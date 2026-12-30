@@ -229,6 +229,7 @@ pub async fn execute_entry_via_worker(
             json!({
                 "authorizeUrl": started.authorization_url,
                 "email": entry.email,
+                "accountName": acct_name,
                 "password": entry.password,
                 "totpSecret": entry.totp_secret,
                 "totpCode": totp_code,
@@ -253,6 +254,7 @@ pub async fn execute_entry_via_worker(
         let out = runtime
             .run_login(
                 &entry.email,
+                &acct_name,
                 &entry.password,
                 &entry.totp_secret,
                 worker_proxy.as_deref(),
@@ -281,7 +283,7 @@ pub async fn execute_entry_via_worker(
                 complete_oauth(host, flow_id, &cb, create_cfg).await?
             } else {
                 let tok = res.tokens.unwrap();
-                let doc = if tok.get("accounts").is_some() || tok.get("credentials").is_some() {
+                let mut doc = if tok.get("accounts").is_some() || tok.get("credentials").is_some() {
                     tok
                 } else {
                     json!({
@@ -292,7 +294,30 @@ pub async fn execute_entry_via_worker(
                         }]
                     })
                 };
-                import_oauth_tokens(host, chosen_proxy_id.as_deref(), create_cfg, doc).await?
+                // 保持已有 CPR 账号名（如 0-0-team5x-...），避免 401 原地重登把账号名覆写回裸邮箱
+                if let Some(first) = doc
+                    .get_mut("accounts")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|arr| arr.first_mut())
+                    .and_then(Value::as_object_mut)
+                {
+                    first.insert("name".into(), Value::String(acct_name.clone()));
+                } else if let Some(obj) = doc.as_object_mut()
+                    && obj.contains_key("credentials")
+                {
+                    obj.insert("name".into(), Value::String(acct_name.clone()));
+                }
+                // 401 原地重登且 CPR 原账号已绑代理时传 None，由 CPR upsert coalesce 保留原代理，避免原代理停用导致重登失败
+                let import_proxy = if is_relogin
+                    && existing
+                        .and_then(|a| a.outbound_proxy_id.as_deref())
+                        .is_some()
+                {
+                    None
+                } else {
+                    chosen_proxy_id.as_deref()
+                };
+                import_oauth_tokens(host, import_proxy, create_cfg, doc).await?
             };
             let final_id = if !acct_id.is_empty() {
                 acct_id
@@ -393,15 +418,48 @@ pub async fn execute_entry_via_worker(
 pub async fn run_reconcile_tick(
     host: &HostClient,
     runtime: &Arc<BuiltinRuntimeManager>,
+    state_lock: &tokio::sync::Mutex<()>,
+    in_flight: &tokio::sync::Mutex<std::collections::BTreeSet<String>>,
 ) -> Result<Value, PluginFault> {
     let settings = load_settings(host).await?;
-    let mut pool = load_pool(host).await?;
     let accounts = list_openai_accounts(host).await?;
-    let mut dirty = sync_pool_with_cpr(&mut pool, &accounts);
-
     let now = now_ms();
-    pool.recent_replenish_ms
-        .retain(|&t| now.saturating_sub(t) < ONE_HOUR_MS);
+
+    let (candidates_relogin, need_replenish_budget, mut pool_snapshot) = {
+        let _guard = state_lock.lock().await;
+        let mut pool = load_pool(host).await?;
+        let mut dirty = sync_pool_with_cpr(&mut pool, &accounts);
+        let before_len = pool.recent_replenish_ms.len();
+        pool.recent_replenish_ms
+            .retain(|&t| now.saturating_sub(t) < ONE_HOUR_MS);
+        if pool.recent_replenish_ms.len() != before_len {
+            dirty = true;
+        }
+        if dirty {
+            save_pool(host, &pool).await?;
+        }
+        let cooldown_ms = u64::from(settings.relogin_cooldown_minutes) * 60_000;
+        let busy = in_flight.lock().await;
+        let relogin_ids: Vec<String> = if settings.auto_relogin_401 {
+            pool.items
+                .iter()
+                .filter(|e| {
+                    !busy.contains(&e.id)
+                        && e.status == EntryStatus::ReloginNeeded
+                        && !e.password.trim().is_empty()
+                        && e.consecutive_failures < settings.max_consecutive_failures
+                        && e.last_action_at_ms
+                            .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
+                })
+                .take(MAX_AUTO_ACTIONS_PER_TICK)
+                .map(|e| e.id.clone())
+                .collect()
+        } else {
+            vec![]
+        };
+        let replenish_allowed = settings.watermark_enabled && settings.min_online_teams > 0;
+        (relogin_ids, replenish_allowed, pool)
+    };
 
     let mut relogged = 0usize;
     let mut replenished = 0usize;
@@ -420,47 +478,59 @@ pub async fn run_reconcile_tick(
         let cooldown_ms = u64::from(settings.relogin_cooldown_minutes) * 60_000;
         let mut actions_done = 0usize;
 
-        // 阶段 1：Team 401 自动原地重登
-        if settings.auto_relogin_401 {
-            for idx in 0..pool.items.len() {
-                if actions_done >= MAX_AUTO_ACTIONS_PER_TICK {
-                    break;
-                }
-                let eligible = {
-                    let e = &pool.items[idx];
-                    e.status == EntryStatus::ReloginNeeded
-                        && !e.password.trim().is_empty()
-                        && e.consecutive_failures < settings.max_consecutive_failures
-                        && e.last_action_at_ms
-                            .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
-                };
-                if !eligible {
+        // 阶段 1：Team 401 自动原地重登（每次执行不持 state_lock，完成后立即落盘）
+        for entry_id in candidates_relogin {
+            if actions_done >= MAX_AUTO_ACTIONS_PER_TICK {
+                break;
+            }
+            {
+                let mut busy = in_flight.lock().await;
+                if !busy.insert(entry_id.clone()) {
                     continue;
                 }
-                actions_done += 1;
-                dirty = true;
-                match execute_entry_via_worker(
-                    host,
-                    runtime,
-                    &mut pool.items[idx],
-                    &settings,
-                    &accounts,
-                    &proxies,
-                    "auto_relogin_401",
-                )
-                .await
-                {
-                    Ok(_) => relogged += 1,
-                    Err(_) => failed += 1,
+            }
+            let mut working = match pool_snapshot
+                .items
+                .iter()
+                .find(|e| e.id == entry_id)
+                .cloned()
+            {
+                Some(e) => e,
+                None => {
+                    in_flight.lock().await.remove(&entry_id);
+                    continue;
                 }
+            };
+            actions_done += 1;
+            let res = execute_entry_via_worker(
+                host,
+                runtime,
+                &mut working,
+                &settings,
+                &accounts,
+                &proxies,
+                "auto_relogin_401",
+            )
+            .await;
+            {
+                let _guard = state_lock.lock().await;
+                if let Ok(mut latest) = load_pool(host).await {
+                    if let Some(slot) = latest.items.iter_mut().find(|e| e.id == entry_id) {
+                        *slot = working;
+                    }
+                    let _ = save_pool(host, &latest).await;
+                    pool_snapshot = latest;
+                }
+            }
+            in_flight.lock().await.remove(&entry_id);
+            match res {
+                Ok(_) => relogged += 1,
+                Err(_) => failed += 1,
             }
         }
 
         // 阶段 2：可选水位自动补位（默认关闭）
-        if settings.watermark_enabled
-            && settings.min_online_teams > 0
-            && actions_done < MAX_AUTO_ACTIONS_PER_TICK
-        {
+        if need_replenish_budget && actions_done < MAX_AUTO_ACTIONS_PER_TICK {
             let online_teams = accounts
                 .iter()
                 .filter(|a| {
@@ -477,51 +547,73 @@ pub async fn run_reconcile_tick(
             let mut deficit = settings.min_online_teams.saturating_sub(online_teams);
             while deficit > 0
                 && actions_done < MAX_AUTO_ACTIONS_PER_TICK
-                && (pool.recent_replenish_ms.len() as u32) < settings.max_replenish_per_hour
+                && (pool_snapshot.recent_replenish_ms.len() as u32)
+                    < settings.max_replenish_per_hour
             {
-                let next_idx = pool.items.iter().position(|e| {
-                    e.status == EntryStatus::Standby
-                        && e.cpr_account_id.is_none()
-                        && !e.password.trim().is_empty()
-                        && e.consecutive_failures < settings.max_consecutive_failures
-                        && e.last_action_at_ms
-                            .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
-                });
-                let Some(idx) = next_idx else {
+                let next_entry = {
+                    let busy = in_flight.lock().await;
+                    pool_snapshot
+                        .items
+                        .iter()
+                        .find(|e| {
+                            !busy.contains(&e.id)
+                                && e.status == EntryStatus::Standby
+                                && e.cpr_account_id.is_none()
+                                && !e.password.trim().is_empty()
+                                && e.consecutive_failures < settings.max_consecutive_failures
+                                && e.last_action_at_ms
+                                    .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
+                        })
+                        .cloned()
+                };
+                let Some(mut working) = next_entry else {
                     break;
                 };
+                let entry_id = working.id.clone();
+                {
+                    let mut busy = in_flight.lock().await;
+                    if !busy.insert(entry_id.clone()) {
+                        break;
+                    }
+                }
                 actions_done += 1;
-                dirty = true;
-                match execute_entry_via_worker(
+                let res = execute_entry_via_worker(
                     host,
                     runtime,
-                    &mut pool.items[idx],
+                    &mut working,
                     &settings,
                     &accounts,
                     &proxies,
                     "watermark_replenish",
                 )
-                .await
+                .await;
+                let ok = res.is_ok();
                 {
-                    Ok(_) => {
-                        pool.recent_replenish_ms.push(now_ms());
-                        replenished += 1;
-                        deficit = deficit.saturating_sub(1);
+                    let _guard = state_lock.lock().await;
+                    if let Ok(mut latest) = load_pool(host).await {
+                        if let Some(slot) = latest.items.iter_mut().find(|e| e.id == entry_id) {
+                            *slot = working;
+                        }
+                        if ok {
+                            latest.recent_replenish_ms.push(now_ms());
+                        }
+                        let _ = save_pool(host, &latest).await;
+                        pool_snapshot = latest;
                     }
-                    Err(_) => {
-                        failed += 1;
-                        break;
-                    }
+                }
+                in_flight.lock().await.remove(&entry_id);
+                if ok {
+                    replenished += 1;
+                    deficit = deficit.saturating_sub(1);
+                } else {
+                    failed += 1;
+                    break;
                 }
             }
         }
     }
 
-    if dirty {
-        save_pool(host, &pool).await?;
-    }
-
-    let need_relogin_count = pool
+    let need_relogin_count = pool_snapshot
         .items
         .iter()
         .filter(|e| e.status == EntryStatus::ReloginNeeded)

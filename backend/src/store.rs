@@ -211,7 +211,7 @@ pub struct ParsedImportLine {
     pub worker_proxy_url: Option<String>,
 }
 
-/// 解析批量导入文本，支持 `----`、`---`、`|`、`\t`、`,` 分隔：
+/// 解析批量导入文本，支持 `----`、`|`、`\t`、`,` 分隔：
 /// `邮箱----密码----2FA[----备注[----代理URL]]`
 pub fn parse_import_lines(raw: &str) -> (Vec<ParsedImportLine>, Vec<String>) {
     let mut parsed = Vec::new();

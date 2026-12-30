@@ -1,5 +1,31 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.3`：深度全链路审计与根治「登录中止于阶段 starting」、并发卡顿及手机端裁切
+
+- **问题**：用户在真实 CPR 宿主机安装 `v0.1.2`（顶部已显示 `● 内置 2FA 引擎就绪`）后点击「一键上号」，持续报 **`登录中止于阶段 starting`**；同时手机端表格左右严重裁切，请求全面彻底排查。
+- **逐层核查定位的全部问题（共 10 项）**：
+  1. **缺少 `TOSUB2_PYTHON`（导致 `starting` 直接中止的主因）**：对照 `sub2api-z/backend/internal/reauthruntime_z/runtime.go:257` 与 `poxiao33/toSub2/src/tls-transport.mjs:452`，`tls-transport.mjs` 启动 Python `curl_cffi` TLS 指纹子进程依赖 `TOSUB2_PYTHON`；`v0.1.2` 在 `env_clear()` 后未设置该变量，导致 `findPythonCommand()` 回退搜索系统 `python3`（无 `curl_cffi`），在进入 `web_login` 前即于 `starting` 阶段中止；
+  2. **密码与 2FA 环境变量名写错**：`runtime.rs` 与 `worker/server.py` 均误传 `SUB2API_LOGIN_PASSWORD` / `SUB2API_LOGIN_TOTP_SECRET`，而 `toSub2/src/protocol-login.mjs` 实际读取 **`CHATGPT_LOGIN_PASSWORD`**、**`CHATGPT_TOTP_SECRET`** 与 **`CHATGPT_PROXY_MAX_ATTEMPTS=1`**；
+  3. **结构化诊断 JSON 字段名写错**：`openai_codex_diagnostics.mjs` 写入字段是 `diag["reason"]`，而 `runtime.rs` 与 `worker/server.py` 误读不存在的 `diag["error"]`，导致永远吞掉真实原因只打印 `登录中止于阶段 starting`，且 `detect_needs_human` 漏掉 `security_check` / `phone_verification_required`；
+  4. **子进程工作目录未隔离**：`RUNNER_PY` 与 `worker/server.py` 运行 `node` 未设置 `cwd=work_dir`，且 `worker/server.py` 对便携包目录名（`toSub2` 误写，实际为 `tosub2`）和 `node` 路径（`node/bin/node`，实际为 `node`）判断有误；
+  5. **401 原地重登覆写既有 CPR 账号名与旧代理风险**：对照 CPR `3.70.0` `upsert_provider_account_in_transaction`，冲突更新会执行 `name = excluded.name`，原代码固定传 `--sub2api-name email` 会把重命名后的账号（如 `0-0-team5x-...`）覆盖回裸邮箱；且重登若传入已停用的原代理 ID 会报错；
+  6. **粗粒度 `op_lock` 阻塞全站**：登录耗时 15–90s 期间持有全局 `op_lock`，阻塞 `GET api/bootstrap` 刷新与 2FA 倒计时更新；
+  7. **批量上号易撞 120s RPC 超时且丢进度**：原 `POST api/pool/onboard` 整批循环结束后才 `save_pool`，且前端把多账号打包在单次 120s 管理请求内；
+  8. **`api/bootstrap` 吞掉 CPR 拉取失败导致误清在线状态**：`list_openai_accounts(host).await.unwrap_or_default()` 在 CPR 瞬时失败时传入空数组给 `sync_pool_with_cpr`，会把全部在线号错标回 `standby` 并落盘；
+  9. **前端细节缺陷**：30 秒 2FA 静默刷新误清空 `error` 报错条；「编辑凭据」弹窗状态下拉缺少 `online` / `needs_human` 选项；
+  10. **移动端表格严重裁切**：窄屏下 6 列宽表横向溢出裁切邮箱与操作按钮，且 5 张 KPI 卡片在 2 列网格末尾留出半行空洞。
+- **具体改动与涉及文件**：
+  - [runtime.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/runtime.rs)：补传 `TOSUB2_PYTHON`、`CHATGPT_LOGIN_PASSWORD`、`CHATGPT_TOTP_SECRET`、`CHATGPT_PROXY_MAX_ATTEMPTS=1`、`CPR_ONBOARD_ACCOUNT_NAME` 并设 `cwd=work_dir`；升级 `SELFCHECK_PY` 真实校验 `import curl_cffi` + `node --version` + `prepare_codex_runtime`；修复 `format_protocol_failure` 读取 `diag["reason"]` 并输出可读中文诊断 + 脱敏错误详情（自动脱敏密码/2FA/邮箱/代理账密/JWT）；新增真实子进程端到端单测 `runner_passes_expected_env_vars_cwd_and_redacts_secrets_on_failure`；
+  - [worker/server.py](file:///Users/zlux/subPlugin/cpr-onboard/worker/server.py)：同步修正 `tosub2`/`node`/`python` 路径、`TOSUB2_PYTHON`/`CHATGPT_LOGIN_PASSWORD`/`CHATGPT_TOTP_SECRET`/`cwd` 及 `diag["reason"]`；
+  - [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/main.rs)：拆分 `state_lock` + 账号级 `in_flight` + `reconcile_lock`，登录不锁全站、逐条即时落盘；401 原地重登保留 CPR 原账号名与既有代理；`api/bootstrap` 仅在 CPR 拉取成功时同步并暴露 `runningIds` / `syncWarning`；`api/worker/test` 内置模式执行真实自检；`api/pool/update` 补齐 5 种状态；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue)、[types.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/types.ts)、[style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)：`≤ 768px` 切换无裁切移动端卡片列表（含日志卡片）与 `2+2+1` 通栏 KPI 网格；批量上号改为逐条请求并实时展示进度条；静默 2FA 刷新不再清空错误提示；补全编辑状态下拉与登录代理提示；
+  - 版本递增至 `0.1.3`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)），新增 [v0.1.3.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.3.md)。
+- **验证**：
+  - 后端：`cargo fmt --check` 通过、`cargo test --locked --offline`（8 项单测含真实子进程 env/cwd/脱敏验证 + 1 项 `host_compatibility`，9/9 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 告警）；
+  - 真实二进制与 Worker 集成冒烟：启动编译后的 `cpr-onboard` 真实二进制走完 CPR v9 RPC 握手、导入、CAS 状态写入、503 降级保护（确认不误清在线状态）与状态更新；`worker/server.py` 模拟 `sub2api-reauth` 布局运行通过；`python3 -m py_compile` 通过；
+  - 前端：`pnpm --dir frontend build`（`vue-tsc --noEmit && vite build`）通过；CI 版本一致性校验通过。
+- **未验证项**：① 本机 Chrome 未开启远程调试端口，移动端 `390×844` 与桌面端实时浏览器截图本次未能自动化核验；② 待推送 `v0.1.3` 后在真实 Linux `x86_64` CPR `3.70.0` 宿主机实测完整一键上号（含无代理/配置代理）与 Team 401 原地重登闭环。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.2`：内置托管 2FA 登录引擎（安装即用，免部署外部 Worker）
 
 - **需求**：用户反馈希望像 `sub2api-z` 一样内置 Worker，上传插件启用后即可直接一键上号与 401 自动重登，无需额外手工部署外部 Worker。

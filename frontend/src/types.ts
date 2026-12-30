@@ -118,6 +118,8 @@ export interface BootstrapData {
   version: string
   engineMode?: 'builtin' | 'external'
   builtinRuntime?: BuiltinRuntimeStatus
+  runningIds?: string[]
+  syncWarning?: string | null
   settings: PoolSettings
   summary: {
     total: number

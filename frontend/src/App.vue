@@ -29,6 +29,7 @@ import type { BootstrapData, CredentialItem, EntryStatus, ManualStartResult, Poo
 const data = ref<BootstrapData | null>(null)
 const loading = ref(false)
 const pending = ref('')
+const batchProgress = ref('')
 const notice = ref('')
 const error = ref('')
 const tab = ref<'pool' | 'logs'>('pool')
@@ -207,15 +208,17 @@ async function copyField(key: string, val?: string | null) {
 }
 
 async function loadBootstrap(silent = false) {
-  if (!silent) loading.value = true
-  error.value = ''
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
   try {
     data.value = await api.bootstrap()
     tickOffsetSecs.value = 0
     const existing = new Set((data.value?.items ?? []).map(i => i.id))
     selectedIds.value = selectedIds.value.filter(id => existing.has(id))
   } catch (e) {
-    error.value = (e as Error).message
+    if (!silent) error.value = (e as Error).message
   } finally {
     if (!silent) loading.value = false
   }
@@ -265,24 +268,48 @@ async function submitImport() {
   }
 }
 
+function isEntryRunning(id: string): boolean {
+  return pending.value === `onboard:${id}` || (data.value?.runningIds ?? []).includes(id)
+}
+
 async function runWorkerOnboard(ids: string[]) {
   if (!ids.length) return
   error.value = ''
   notice.value = ''
-  pending.value = ids.length === 1 ? `onboard:${ids[0]}` : 'onboard:batch'
+  batchProgress.value = ''
+  const engineLabel = data.value?.engineMode === 'external' ? '外部 Worker' : '内置 2FA 引擎'
+  let succeeded = 0
+  let failed = 0
+  let firstErr = ''
   try {
-    const res = await api.onboard(ids)
-    await loadBootstrap(true)
-    if (res.failed === 0) {
-      notice.value = `Worker 执行成功：完成 ${res.succeeded} 个账号的上号/重登。`
-    } else {
-      const firstErr = res.results.find(r => !r.ok)?.error || '请查看日志详情'
-      error.value = `成功 ${res.succeeded} 个，失败 ${res.failed} 个：${firstErr}`
+    for (let idx = 0; idx < ids.length; idx += 1) {
+      const id = ids[idx]
+      const email = data.value?.items.find(i => i.id === id)?.email || id
+      pending.value = ids.length === 1 ? `onboard:${id}` : 'onboard:batch'
+      if (ids.length > 1) {
+        batchProgress.value = `正在使用${engineLabel}上号（${idx + 1}/${ids.length}）：${email}…`
+      }
+      try {
+        const res = await api.onboard([id])
+        succeeded += res.succeeded
+        failed += res.failed
+        if (!firstErr && res.failed > 0) {
+          firstErr = res.results.find(r => !r.ok)?.error || '请查看日志详情'
+        }
+      } catch (e) {
+        failed += 1
+        if (!firstErr) firstErr = (e as Error).message
+      }
+      await loadBootstrap(true)
     }
-  } catch (e) {
-    error.value = (e as Error).message
+    if (failed === 0) {
+      notice.value = `${engineLabel}执行成功：完成 ${succeeded} 个账号的上号/重登。`
+    } else {
+      error.value = `成功 ${succeeded} 个，失败 ${failed} 个：${firstErr || '请查看日志详情'}`
+    }
   } finally {
     pending.value = ''
+    batchProgress.value = ''
   }
 }
 
@@ -639,6 +666,16 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <div v-if="batchProgress" class="notice tone-info" role="status">
+      <RefreshCw :size="16" class="spin-icon" />
+      <span>{{ batchProgress }}</span>
+    </div>
+
+    <div v-if="data?.syncWarning" class="notice tone-warning" role="status">
+      <CircleAlert :size="16" />
+      <span>同步 CPR 账号列表时出现瞬时异常（已保留本地池状态，未覆盖）：{{ data.syncWarning }}</span>
+    </div>
+
     <div v-if="notice" class="notice tone-success" role="status">
       <CheckCircle2 :size="16" />
       <span>{{ notice }}</span>
@@ -732,47 +769,127 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Pool Table -->
-      <div v-if="tab === 'pool'" class="table-wrap">
-        <table v-if="filteredItems.length" class="pool-table">
-          <thead>
-            <tr>
-              <th style="width: 36px">
+      <!-- Pool Table (Desktop) + Responsive Cards (Mobile) -->
+      <div v-if="tab === 'pool'">
+        <template v-if="filteredItems.length">
+          <div class="table-wrap desktop-only">
+            <table class="pool-table">
+              <thead>
+                <tr>
+                  <th style="width: 36px">
+                    <ZCheckbox :model-value="allFilteredSelected" @update:model-value="toggleSelectAll(Boolean($event))" />
+                  </th>
+                  <th>Team 账号 / 备注</th>
+                  <th>状态与 CPR 绑定</th>
+                  <th>实时 2FA 验证码</th>
+                  <th>出口代理</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in filteredItems" :key="item.id">
+                  <td>
+                    <ZCheckbox
+                      :model-value="selectedIds.includes(item.id)"
+                      @update:model-value="toggleSelectOne(item.id, Boolean($event))"
+                    />
+                  </td>
+                  <td class="col-email">
+                    <div class="acct-main">{{ item.email }}</div>
+                    <div class="acct-sub">
+                      <span v-if="item.notes">{{ item.notes }}</span>
+                      <span v-if="item.reloginCount > 0" class="tag-chip">已自动重登 {{ item.reloginCount }} 次</span>
+                      <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="pill-row">
+                      <span class="tag-chip" :class="statusMeta(item).tone">{{ statusMeta(item).text }}</span>
+                      <span v-if="isEntryRunning(item.id)" class="tag-chip tone-info">登录中…</span>
+                      <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="g" class="tag-chip">{{ g }}</span>
+                      <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
+                    </div>
+                    <div v-if="item.lastError" class="err-hint">{{ item.lastError }}</div>
+                    <div v-else-if="item.lastSuccessAtMs" class="meta-sub">最近成功：{{ formatTime(item.lastSuccessAtMs) }}</div>
+                  </td>
+                  <td>
+                    <div v-if="item.totpCode" class="totp-box">
+                      <code class="totp-code">{{ item.totpCode }}</code>
+                      <span class="totp-rem">{{ totpCountdown(item.totpRemaining) }}s</span>
+                      <button
+                        type="button"
+                        class="mini-copy"
+                        :title="`复制 ${item.email} 当前 6 位 2FA 验证码`"
+                        @click="copyField(`totp:${item.id}`, item.totpCode)"
+                      >
+                        <Copy :size="12" />
+                        {{ copiedKey === `totp:${item.id}` ? '已复制' : '' }}
+                      </button>
+                    </div>
+                    <span v-else class="meta-sub">{{ item.hasTotp ? '密钥格式无效' : '未配置 2FA' }}</span>
+                  </td>
+                  <td>
+                    <span class="tag-chip">{{ proxyNameOf(item) }}</span>
+                  </td>
+                  <td>
+                    <div class="row-actions">
+                      <ZButton
+                        size="small"
+                        type="primary"
+                        :loading="isEntryRunning(item.id)"
+                        :disabled="!!pending || isEntryRunning(item.id) || !item.hasPassword"
+                        :title="item.status === 'relogin_needed' ? '自动原地重登该 401 账号' : '使用内置 2FA 引擎一键上号'"
+                        @click="runWorkerOnboard([item.id])"
+                      >
+                        <template #icon><Play :size="13" /></template>
+                        {{ item.cprAccountId ? '重登' : '一键上号' }}
+                      </ZButton>
+                      <ZButton size="small" :disabled="!!pending" @click="openManualModal(item)">
+                        <template #icon><KeyRound :size="13" /></template>
+                        手工授权
+                      </ZButton>
+                      <ZButton size="small" :disabled="!!pending" title="编辑凭据" @click="openEditModal(item)">
+                        <template #icon><Pencil :size="13" /></template>
+                      </ZButton>
+                      <ZButton size="small" type="danger" :disabled="!!pending" title="从池中移除（不删 CPR 账号）" @click="requestDelete([item])">
+                        <template #icon><Trash2 :size="13" /></template>
+                      </ZButton>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="mobile-only mobile-card-list">
+            <div class="mobile-select-bar">
+              <label class="mobile-select-all">
                 <ZCheckbox :model-value="allFilteredSelected" @update:model-value="toggleSelectAll(Boolean($event))" />
-              </th>
-              <th>Team 账号 / 备注</th>
-              <th>状态与 CPR 绑定</th>
-              <th>实时 2FA 验证码</th>
-              <th>出口代理</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in filteredItems" :key="item.id">
-              <td>
+                <span>全选当前 {{ filteredItems.length }} 项</span>
+              </label>
+            </div>
+            <article v-for="item in filteredItems" :key="`m-${item.id}`" class="mobile-entry-card">
+              <div class="mobile-card-head">
                 <ZCheckbox
                   :model-value="selectedIds.includes(item.id)"
                   @update:model-value="toggleSelectOne(item.id, Boolean($event))"
                 />
-              </td>
-              <td class="col-email">
-                <div class="acct-main">{{ item.email }}</div>
-                <div class="acct-sub">
-                  <span v-if="item.notes">{{ item.notes }}</span>
-                  <span v-if="item.reloginCount > 0" class="tag-chip">已自动重登 {{ item.reloginCount }} 次</span>
-                  <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
+                <div class="mobile-card-title">
+                  <div class="acct-main">{{ item.email }}</div>
+                  <div v-if="item.notes" class="meta-sub">{{ item.notes }}</div>
                 </div>
-              </td>
-              <td>
-                <div class="pill-row">
-                  <span class="tag-chip" :class="statusMeta(item).tone">{{ statusMeta(item).text }}</span>
-                  <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="g" class="tag-chip">{{ g }}</span>
-                  <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
-                </div>
-                <div v-if="item.lastError" class="err-hint">{{ item.lastError }}</div>
-                <div v-else-if="item.lastSuccessAtMs" class="meta-sub">最近成功：{{ formatTime(item.lastSuccessAtMs) }}</div>
-              </td>
-              <td>
+              </div>
+              <div class="pill-row">
+                <span class="tag-chip" :class="statusMeta(item).tone">{{ statusMeta(item).text }}</span>
+                <span v-if="isEntryRunning(item.id)" class="tag-chip tone-info">登录中…</span>
+                <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="`mg-${g}`" class="tag-chip">{{ g }}</span>
+                <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
+                <span v-if="item.reloginCount > 0" class="tag-chip">已重登 {{ item.reloginCount }} 次</span>
+                <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
+              </div>
+              <div v-if="item.lastError" class="err-hint mobile-err">{{ item.lastError }}</div>
+              <div v-else-if="item.lastSuccessAtMs" class="meta-sub">最近成功：{{ formatTime(item.lastSuccessAtMs) }}</div>
+              <div class="mobile-card-meta">
                 <div v-if="item.totpCode" class="totp-box">
                   <code class="totp-code">{{ item.totpCode }}</code>
                   <span class="totp-rem">{{ totpCountdown(item.totpRemaining) }}s</span>
@@ -783,71 +900,83 @@ onUnmounted(() => {
                     @click="copyField(`totp:${item.id}`, item.totpCode)"
                   >
                     <Copy :size="12" />
-                    {{ copiedKey === `totp:${item.id}` ? '已复制' : '' }}
+                    {{ copiedKey === `totp:${item.id}` ? '已复制' : '复制' }}
                   </button>
                 </div>
-                <span v-else class="meta-sub">{{ item.hasTotp ? '密钥格式无效' : '未配置 2FA' }}</span>
-              </td>
-              <td>
-                <span class="tag-chip">{{ proxyNameOf(item) }}</span>
-              </td>
-              <td>
-                <div class="row-actions">
-                  <ZButton
-                    size="small"
-                    type="primary"
-                    :loading="pending === `onboard:${item.id}`"
-                    :disabled="!!pending || !item.hasPassword"
-                    :title="item.status === 'relogin_needed' ? '自动原地重登该 401 账号' : '使用内置 2FA 引擎一键上号'"
-                    @click="runWorkerOnboard([item.id])"
-                  >
-                    <template #icon><Play :size="13" /></template>
-                    {{ item.cprAccountId ? '重登' : '一键上号' }}
-                  </ZButton>
-                  <ZButton size="small" :disabled="!!pending" @click="openManualModal(item)">
-                    <template #icon><KeyRound :size="13" /></template>
-                    手工授权
-                  </ZButton>
-                  <ZButton size="small" :disabled="!!pending" title="编辑凭据" @click="openEditModal(item)">
-                    <template #icon><Pencil :size="13" /></template>
-                  </ZButton>
-                  <ZButton size="small" type="danger" :disabled="!!pending" title="从池中移除（不删 CPR 账号）" @click="requestDelete([item])">
-                    <template #icon><Trash2 :size="13" /></template>
-                  </ZButton>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+                <span v-else class="meta-sub">{{ item.hasTotp ? '2FA 密钥格式无效' : '未配置 2FA' }}</span>
+                <span class="tag-chip">代理：{{ proxyNameOf(item) }}</span>
+              </div>
+              <div class="mobile-card-actions">
+                <ZButton
+                  size="small"
+                  type="primary"
+                  :loading="isEntryRunning(item.id)"
+                  :disabled="!!pending || isEntryRunning(item.id) || !item.hasPassword"
+                  @click="runWorkerOnboard([item.id])"
+                >
+                  <template #icon><Play :size="13" /></template>
+                  {{ item.cprAccountId ? '重登' : '一键上号' }}
+                </ZButton>
+                <ZButton size="small" :disabled="!!pending" @click="openManualModal(item)">
+                  <template #icon><KeyRound :size="13" /></template>
+                  手工授权
+                </ZButton>
+                <ZButton size="small" :disabled="!!pending" @click="openEditModal(item)">
+                  <template #icon><Pencil :size="13" /></template>
+                  编辑
+                </ZButton>
+                <ZButton size="small" type="danger" :disabled="!!pending" @click="requestDelete([item])">
+                  <template #icon><Trash2 :size="13" /></template>
+                  移出
+                </ZButton>
+              </div>
+            </article>
+          </div>
+        </template>
         <div v-else class="empty-box">
           {{ loading ? '正在读取 Team 凭据池…' : '暂无凭据，点击右上角「批量导入」粘贴 邮箱----密码----2FA 即可开始。' }}
         </div>
       </div>
 
-      <!-- Logs Table -->
-      <div v-else class="table-wrap">
-        <table v-if="data?.logs.length" class="pool-table">
-          <thead>
-            <tr>
-              <th>时间</th>
-              <th>类型</th>
-              <th>账号</th>
-              <th>结果</th>
-              <th>说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="ev in data.logs" :key="ev.id">
-              <td class="mono" style="white-space: nowrap">{{ formatTime(ev.atMs) }}</td>
-              <td><span class="tag-chip">{{ ev.kind }}</span></td>
-              <td class="acct-main">{{ ev.email }}</td>
-              <td>
+      <!-- Logs Table (Desktop) + Cards (Mobile) -->
+      <div v-else>
+        <template v-if="data?.logs.length">
+          <div class="table-wrap desktop-only">
+            <table class="pool-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>类型</th>
+                  <th>账号</th>
+                  <th>结果</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="ev in data.logs" :key="ev.id">
+                  <td class="mono" style="white-space: nowrap">{{ formatTime(ev.atMs) }}</td>
+                  <td><span class="tag-chip">{{ ev.kind }}</span></td>
+                  <td class="acct-main">{{ ev.email }}</td>
+                  <td>
+                    <span class="tag-chip" :class="ev.ok ? 'tone-green' : 'tone-danger'">{{ ev.ok ? '成功' : '失败' }}</span>
+                  </td>
+                  <td class="meta-sub">{{ ev.message }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="mobile-only mobile-card-list">
+            <article v-for="ev in data.logs" :key="`ml-${ev.id}`" class="mobile-entry-card">
+              <div class="pill-row">
                 <span class="tag-chip" :class="ev.ok ? 'tone-green' : 'tone-danger'">{{ ev.ok ? '成功' : '失败' }}</span>
-              </td>
-              <td class="meta-sub">{{ ev.message }}</td>
-            </tr>
-          </tbody>
-        </table>
+                <span class="tag-chip">{{ ev.kind }}</span>
+                <span class="meta-sub mono">{{ formatTime(ev.atMs) }}</span>
+              </div>
+              <div class="acct-main">{{ ev.email }}</div>
+              <div :class="ev.ok ? 'meta-sub' : 'err-hint mobile-err'">{{ ev.message }}</div>
+            </article>
+          </div>
+        </template>
         <div v-else class="empty-box">暂无上号或 401 重登日志。</div>
       </div>
     </section>
@@ -986,12 +1115,14 @@ onUnmounted(() => {
           <ZInput v-model="editDraft.notes" placeholder="如：美区 Team 批次 A" />
         </div>
         <div class="dlg-field">
-          <label class="dlg-label">重置状态</label>
+          <label class="dlg-label">条目状态</label>
           <ZSelect
             v-model="editDraft.status"
             :options="[
               { value: 'standby', label: '候补待上号（清零失败计数）' },
+              { value: 'online', label: '已在线绑定（清零报错）' },
               { value: 'relogin_needed', label: '标记为 401 待重登' },
+              { value: 'needs_human', label: '需人工介入' },
               { value: 'disabled', label: '停用（不参与自动巡检）' },
             ]"
           />
@@ -1024,6 +1155,7 @@ onUnmounted(() => {
           <div class="dlg-field">
             <label class="dlg-label">默认登录 / 下载代理 URL（可选）</label>
             <ZInput v-model="settingsDraft.workerProxyUrl" placeholder="http://user:pass@host:port 或 socks5://...（直连畅通可留空）" />
+            <p class="dlg-help">服务器直连 chatgpt.com 受限、触发风控校验，或 CPR 代理带账密鉴权（列表不暴露密码）时，请在此填写完整登录代理地址。</p>
           </div>
           <div class="dlg-grid2">
             <div class="dlg-field">
@@ -1085,7 +1217,7 @@ onUnmounted(() => {
         <div class="switch-row">
           <div class="switch-row-text">
             <b>Team 401 自动原地重新登录</b>
-            <span>后台巡检发现池内账号在 CPR 报 401 / credential_expired 时自动调用 Worker 原地刷新凭据并恢复启用。</span>
+            <span>后台巡检发现池内账号在 CPR 报 401 / credential_expired 时自动调用内置 2FA 引擎（或外部 Worker）原地刷新凭据、保留原名与分组并恢复启用。</span>
           </div>
           <ZSwitch v-model="settingsDraft.autoRelogin401" />
         </div>

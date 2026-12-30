@@ -10,8 +10,9 @@
 - [x] 配置 `scripts/package.sh` 与 GitHub Actions `x86_64-unknown-linux-gnu` 自动打包发布流水线
 - [x] 推送 `main` 与 `v0.1.0` / `v0.1.1` 修复乐观锁 `state version conflicts` 并发布 Linux `x86_64` 归档
 - [x] `v0.1.2`：内置托管无浏览器 2FA 登录引擎（自动下载、SHA-256 校验、安全解压并自检 `sub2api-reauth` 便携运行包，安装即用免配外部 Worker）
+- [x] `v0.1.3`：全链路深度排查与修复（补传 `TOSUB2_PYTHON`、修正 `CHATGPT_LOGIN_PASSWORD`/`CHATGPT_TOTP_SECRET`/`cwd`、修正 `diag["reason"]` 中文诊断与脱敏、保留 401 重登原账号名与代理、拆分粗锁防止阻塞与批处理超时、修复 503 同步误清与 30s 刷新吞报错、重构 `≤768px` 移动端卡片布局消除裁切）
 
 ## 待办
 
-- [ ] 在真实 CPR `3.70.0` Linux 宿主机升级 `v0.1.2` 实测内置 2FA 引擎首次自动准备、一键上号与 Team 401 自动原地重登闭环
+- [ ] 推送 `v0.1.3` 并在真实 CPR `3.70.0` Linux 宿主机升级实测内置 2FA 引擎一键上号、真实错误诊断、Team 401 原地重登及手机端界面渲染
 - [ ] 后续可选：接入本机 `fingerprint-chromium` 作为 `CPR_LOGIN_CMD` 后端，实现本地可见窗口一键上号（自动接管 `127.0.0.1:1455` 回调）

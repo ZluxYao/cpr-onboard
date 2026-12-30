@@ -34,11 +34,19 @@ use gateway_plugin_sdk::{
     },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 struct Runtime {
-    op_lock: Mutex<()>,
+    /// 短临界区状态读写锁（绝不跨越 15–90s 网络登录持有，确保页面刷新与 2FA 读取零卡顿）
+    state_lock: Mutex<()>,
+    /// 正在登录/重登中的凭据 ID 集合，防止同一账号并发重复登录
+    in_flight: Mutex<BTreeSet<String>>,
+    /// 防止重叠的后台巡检同时执行
+    reconcile_lock: Mutex<()>,
     builtin: Arc<BuiltinRuntimeManager>,
 }
 
@@ -128,17 +136,24 @@ async fn dispatch_route(
     let route = (req.method.as_str(), req.path.as_str());
 
     if route == ("GET", "api/bootstrap") {
-        let _guard = rt.op_lock.lock().await;
         let settings = load_settings(host).await?;
-        let mut pool = load_pool(host).await?;
         let logs = load_logs(host).await?;
-        let accounts = list_openai_accounts(host).await.unwrap_or_default();
+        let accounts_res = list_openai_accounts(host).await;
         let groups = list_groups(host).await.unwrap_or_default();
         let proxies = list_proxies(host).await.unwrap_or_default();
+        let sync_warning = accounts_res.as_ref().err().map(|e| e.message.clone());
+        let accounts = accounts_res.unwrap_or_default();
 
-        if sync_pool_with_cpr(&mut pool, &accounts) {
-            let _ = save_pool(host, &pool).await;
-        }
+        let pool = {
+            let _guard = rt.state_lock.lock().await;
+            let mut pool = load_pool(host).await?;
+            // 仅在 CPR 账号列表拉取成功时才执行同步，避免瞬时查询失败误把所有在线号清空回候补状态
+            if sync_warning.is_none() && sync_pool_with_cpr(&mut pool, &accounts) {
+                let _ = save_pool(host, &pool).await;
+            }
+            pool
+        };
+        let running_ids: Vec<String> = rt.in_flight.lock().await.iter().cloned().collect();
         let by_id: BTreeMap<&str, _> = accounts.iter().map(|a| (a.id.as_str(), a)).collect();
         let secs = now_secs();
 
@@ -189,6 +204,8 @@ async fn dispatch_route(
             "version": env!("CARGO_PKG_VERSION"),
             "engineMode": if settings.worker_url.trim().is_empty() { "builtin" } else { "external" },
             "builtinRuntime": rt.builtin.status(),
+            "runningIds": running_ids,
+            "syncWarning": sync_warning,
             "settings": settings,
             "summary": {
                 "total": pool.items.len(),
@@ -251,8 +268,24 @@ async fn dispatch_route(
                     (!cur.worker_proxy_url.trim().is_empty())
                         .then(|| cur.worker_proxy_url.trim().to_owned())
                 });
+            let mut st = rt.builtin.status();
+            if st.state == "ready" {
+                match rt.builtin.verify_ready_dir().await {
+                    Ok(info) => {
+                        st.message = format!("内置 2FA 引擎自检通过（{info}）");
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "builtin",
+                            "builtinRuntime": st,
+                        }));
+                    }
+                    Err(err) => {
+                        return Err(fault(err));
+                    }
+                }
+            }
             rt.builtin.ensure_background(proxy_opt, true);
-            let st = rt.builtin.status();
+            st = rt.builtin.status();
             return Ok(json!({
                 "ok": st.state == "ready",
                 "mode": "builtin",
@@ -282,12 +315,17 @@ async fn dispatch_route(
                 "未识别到有效账号行（格式：邮箱----密码----2FA）".into()
             })));
         }
-        let _guard = rt.op_lock.lock().await;
-        let mut pool = load_pool(host).await?;
-        let (added, updated) = upsert_import_entries(&mut pool, lines, default_proxy, now_ms());
-        let accounts = list_openai_accounts(host).await.unwrap_or_default();
-        sync_pool_with_cpr(&mut pool, &accounts);
-        save_pool(host, &pool).await?;
+        let accounts = list_openai_accounts(host).await.ok();
+        let (added, updated) = {
+            let _guard = rt.state_lock.lock().await;
+            let mut pool = load_pool(host).await?;
+            let (added, updated) = upsert_import_entries(&mut pool, lines, default_proxy, now_ms());
+            if let Some(ref accts) = accounts {
+                sync_pool_with_cpr(&mut pool, accts);
+            }
+            save_pool(host, &pool).await?;
+            (added, updated)
+        };
         append_log(
             host,
             now_ms(),
@@ -312,7 +350,7 @@ async fn dispatch_route(
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| fault("缺少凭据 ID"))?;
-        let _guard = rt.op_lock.lock().await;
+        let _guard = rt.state_lock.lock().await;
         let mut pool = load_pool(host).await?;
         let entry = pool
             .items
@@ -361,11 +399,17 @@ async fn dispatch_route(
                     entry.consecutive_failures = 0;
                     entry.last_error = None;
                 }
+                "online" => {
+                    entry.status = EntryStatus::Online;
+                    entry.consecutive_failures = 0;
+                    entry.last_error = None;
+                }
                 "disabled" => entry.status = EntryStatus::Disabled,
                 "relogin_needed" => {
                     entry.status = EntryStatus::ReloginNeeded;
                     entry.consecutive_failures = 0;
                 }
+                "needs_human" => entry.status = EntryStatus::NeedsHuman,
                 _ => {}
             }
         }
@@ -387,7 +431,7 @@ async fn dispatch_route(
         } else {
             return Err(fault("缺少要删除的凭据 ID"));
         };
-        let _guard = rt.op_lock.lock().await;
+        let _guard = rt.state_lock.lock().await;
         let mut pool = load_pool(host).await?;
         let before = pool.items.len();
         pool.items.retain(|e| !ids.contains(&e.id));
@@ -438,33 +482,65 @@ async fn dispatch_route(
         } else {
             return Err(fault("请选择要上号/重登的凭据"));
         };
-        let _guard = rt.op_lock.lock().await;
         let settings = load_settings(host).await?;
-        let mut pool = load_pool(host).await?;
         let accounts = list_openai_accounts(host).await?;
         let proxies = list_proxies(host).await.unwrap_or_default();
-        sync_pool_with_cpr(&mut pool, &accounts);
+        {
+            let _guard = rt.state_lock.lock().await;
+            let mut pool = load_pool(host).await?;
+            if sync_pool_with_cpr(&mut pool, &accounts) {
+                save_pool(host, &pool).await?;
+            }
+        }
 
         let mut results = Vec::new();
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         for id in ids {
-            let Some(pos) = pool.items.iter().position(|e| e.id == id) else {
+            {
+                let mut busy = rt.in_flight.lock().await;
+                if !busy.insert(id.clone()) {
+                    failed += 1;
+                    results.push(json!({
+                        "id": id,
+                        "email": "",
+                        "ok": false,
+                        "error": "该账号正在登录中，请勿重复点击",
+                    }));
+                    continue;
+                }
+            }
+            let entry_opt = {
+                let _guard = rt.state_lock.lock().await;
+                let pool = load_pool(host).await?;
+                pool.items.into_iter().find(|e| e.id == id)
+            };
+            let Some(mut working) = entry_opt else {
+                rt.in_flight.lock().await.remove(&id);
                 continue;
             };
-            pool.items[pos].consecutive_failures = 0;
-            let email = pool.items[pos].email.clone();
-            match execute_entry_via_worker(
+            working.consecutive_failures = 0;
+            let email = working.email.clone();
+            let exec_res = execute_entry_via_worker(
                 host,
                 &rt.builtin,
-                &mut pool.items[pos],
+                &mut working,
                 &settings,
                 &accounts,
                 &proxies,
                 "manual_worker",
             )
-            .await
+            .await;
             {
+                let _guard = rt.state_lock.lock().await;
+                let mut latest = load_pool(host).await?;
+                if let Some(slot) = latest.items.iter_mut().find(|e| e.id == id) {
+                    *slot = working;
+                }
+                save_pool(host, &latest).await?;
+            }
+            rt.in_flight.lock().await.remove(&id);
+            match exec_res {
                 Ok(r) => {
                     succeeded += 1;
                     results.push(json!({ "id": id, "email": email, "ok": true, "detail": r }));
@@ -476,7 +552,6 @@ async fn dispatch_route(
                 }
             }
         }
-        save_pool(host, &pool).await?;
         return Ok(json!({
             "ok": failed == 0,
             "succeeded": succeeded,
@@ -567,20 +642,21 @@ async fn dispatch_route(
             .ok_or_else(|| fault("请粘贴浏览器回跳的完整回调 URL"))?;
         let is_relogin = body["isRelogin"].as_bool().unwrap_or(false);
 
-        let _guard = rt.op_lock.lock().await;
         let settings = load_settings(host).await?;
-        let mut pool = load_pool(host).await?;
-        let entry = pool
-            .items
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| fault("凭据不存在"))?;
+        let entry_snapshot = {
+            let _guard = rt.state_lock.lock().await;
+            let pool = load_pool(host).await?;
+            pool.items
+                .into_iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| fault("凭据不存在"))?
+        };
         let create_cfg = if is_relogin {
             None
         } else {
             Some(CreateAccountSettings {
-                name: &entry.email,
-                notes: &entry.notes,
+                name: &entry_snapshot.email,
+                notes: &entry_snapshot.notes,
                 group_ids: &settings.target_group_ids,
                 weight: settings.default_weight,
                 concurrency_limit: settings.default_concurrency,
@@ -591,25 +667,37 @@ async fn dispatch_route(
             let target_id = if !acct_id.is_empty() {
                 acct_id.clone()
             } else {
-                entry.cpr_account_id.clone().unwrap_or_default()
+                entry_snapshot.cpr_account_id.clone().unwrap_or_default()
             };
             if !target_id.is_empty() {
                 let _ = set_account_enabled(host, &target_id, true).await;
             }
-            entry.relogin_count = entry.relogin_count.saturating_add(1);
         }
-        if !acct_id.is_empty() {
-            entry.cpr_account_id = Some(acct_id);
-        }
-        entry.status = EntryStatus::Online;
-        entry.last_error = None;
-        entry.consecutive_failures = 0;
-        entry.last_action_at_ms = Some(now_ms());
-        entry.last_success_at_ms = Some(now_ms());
-        entry.updated_at_ms = now_ms();
-        let email = entry.email.clone();
-        let aid = entry.cpr_account_id.clone();
-        save_pool(host, &pool).await?;
+        let (email, aid) = {
+            let _guard = rt.state_lock.lock().await;
+            let mut pool = load_pool(host).await?;
+            let entry = pool
+                .items
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| fault("凭据不存在"))?;
+            if is_relogin {
+                entry.relogin_count = entry.relogin_count.saturating_add(1);
+            }
+            if !acct_id.is_empty() {
+                entry.cpr_account_id = Some(acct_id);
+            }
+            entry.status = EntryStatus::Online;
+            entry.last_error = None;
+            entry.consecutive_failures = 0;
+            entry.last_action_at_ms = Some(now_ms());
+            entry.last_success_at_ms = Some(now_ms());
+            entry.updated_at_ms = now_ms();
+            let email = entry.email.clone();
+            let aid = entry.cpr_account_id.clone();
+            save_pool(host, &pool).await?;
+            (email, aid)
+        };
         let msg = if is_relogin {
             "手工重登成功并已恢复启用"
         } else {
@@ -629,8 +717,8 @@ async fn dispatch_route(
     }
 
     if route == ("POST", "api/pool/tick") {
-        let _guard = rt.op_lock.lock().await;
-        return run_reconcile_tick(host, &rt.builtin).await;
+        let _guard = rt.reconcile_lock.lock().await;
+        return run_reconcile_tick(host, &rt.builtin, &rt.state_lock, &rt.in_flight).await;
     }
 
     if route == ("POST", "api/logs/clear") {
@@ -659,7 +747,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Stage::Management, 120_000),
     ]))?;
     let rt = Arc::new(Runtime {
-        op_lock: Mutex::new(()),
+        state_lock: Mutex::new(()),
+        in_flight: Mutex::new(BTreeSet::new()),
+        reconcile_lock: Mutex::new(()),
         builtin: BuiltinRuntimeManager::new(),
     });
     // 插件启动即在后台准备内置 2FA 便携引擎（已缓存则 0ms 直接就绪）
@@ -674,8 +764,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on(methods::RECONCILE, move |call| {
             let rt = rt_maint.clone();
             async move {
-                let _guard = rt.op_lock.lock().await;
-                let _ = run_reconcile_tick(&call.host, &rt.builtin).await;
+                let Ok(_guard) = rt.reconcile_lock.try_lock() else {
+                    return Ok(TypedReply::new(Empty {}));
+                };
+                let _ = run_reconcile_tick(&call.host, &rt.builtin, &rt.state_lock, &rt.in_flight)
+                    .await;
                 Ok(TypedReply::new(Empty {}))
             }
         })?

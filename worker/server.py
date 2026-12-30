@@ -39,6 +39,9 @@ def _detect_needs_human(msg: str) -> bool:
             "captcha",
             "turnstile",
             "arkose",
+            "security_check",
+            "phone_verification_required",
+            "email_otp_required",
             "otp",
             "verification code",
             "email code",
@@ -75,9 +78,14 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
     import shutil
     import tempfile
 
-    rt = Path(runtime_dir)
-    tosub2_root = rt / "toSub2" if (rt / "toSub2").is_dir() else rt
-    node_bin = str(rt / "node" / "bin" / "node") if (rt / "node" / "bin" / "node").is_file() else (shutil.which("node") or "node")
+    rt = Path(runtime_dir).resolve()
+    tosub2_root = rt / "tosub2" if (rt / "tosub2").is_dir() else (rt / "toSub2" if (rt / "toSub2").is_dir() else rt)
+    node_bin = (
+        str(rt / "node")
+        if (rt / "node").is_file()
+        else (str(rt / "node" / "bin" / "node") if (rt / "node" / "bin" / "node").is_file() else (shutil.which("node") or "node"))
+    )
+    python_bin = str(rt / "python") if (rt / "python").is_file() else sys.executable
     adapter_py = rt / "openai_codex_oauth_adapter.py"
     if not adapter_py.is_file():
         return {
@@ -90,6 +98,7 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
     from openai_codex_oauth_adapter import prepare_codex_runtime  # type: ignore
 
     email = str(payload.get("email") or "").strip()
+    account_name = str(payload.get("accountName") or email).strip() or email
     password = str(payload.get("password") or "")
     totp_secret = str(payload.get("totpSecret") or "").strip()
     proxy_url = str(payload.get("proxyUrl") or "").strip()
@@ -111,18 +120,28 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
             "--sub2api-out",
             str(out_path),
             "--sub2api-name",
-            email,
+            account_name,
         ]
         if proxy_url:
             cmd.extend(["--proxy", proxy_url])
         env = os.environ.copy()
-        env["SUB2API_LOGIN_PASSWORD"] = password
+        env["TOSUB2_ROOT"] = str(tosub2_root)
+        env["TOSUB2_PYTHON"] = python_bin
+        env["NODE_EXECUTABLE"] = node_bin
+        env["CHATGPT_LOGIN_PASSWORD"] = password
+        env["CHATGPT_PROXY_MAX_ATTEMPTS"] = "1"
         if totp_secret:
-            env["SUB2API_LOGIN_TOTP_SECRET"] = totp_secret
+            env["CHATGPT_TOTP_SECRET"] = totp_secret
+        else:
+            env.pop("CHATGPT_TOTP_SECRET", None)
         env["SUB2API_PROTOCOL_DIAGNOSTIC_PATH"] = str(diag_path)
         env["SUB2API_PROTOCOL_TASK_ID"] = "1"
+        for k in ("CHATGPT_BASE", "AUTH_BASE", "CHATGPT_PROXY_URL", "OPENAI_CODEX_EXPECTED_WORKSPACE"):
+            env.pop(k, None)
         proc = subprocess.run(
             cmd,
+            cwd=tmp_dir,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -139,7 +158,16 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
         if diag_path.is_file():
             try:
                 diag = json.loads(diag_path.read_text(encoding="utf-8"))
-                err = str(diag.get("error") or diag.get("stage") or err)
+                stage = str(diag.get("stage") or "").strip()
+                reason = str(diag.get("reason") or diag.get("error") or "").strip()
+                if reason == "none":
+                    reason = ""
+                if stage and reason:
+                    err = f"登录失败（阶段：{stage}，原因：{reason}）" + (f" · {err}" if err else "")
+                elif reason:
+                    err = reason
+                elif stage and not err:
+                    err = f"登录中止于阶段 {stage}"
             except Exception:
                 pass
         err = err or f"toSub2 退出码 {proc.returncode}"
