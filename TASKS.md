@@ -8,9 +8,9 @@
 - [x] 对接 CPR 官方 `oauth/start` + `oauth/complete` 一键上号（自动绑定分组/轮询代理/默认权重 100/并发）与 **Team 401 自动原地重登**（带冷却与连续失败上限护栏）
 - [x] 可选水位自动补位（默认关闭）与配套零依赖 Python 轻量 HTTP Worker（`worker/server.py`）
 - [x] 配置 `scripts/package.sh` 与 GitHub Actions `x86_64-unknown-linux-gnu` 自动打包发布流水线
+- [x] 推送 `main` 与 `v0.1.0` 标签至 `ZluxYao/cpr-onboard` 触发 Linux `x86_64` 自动打包与 Release 发布
 
 ## 待办
 
-- [ ] 创建 GitHub 仓库并推送 `v0.1.0` 触发 Linux `x86_64` 打包发布
 - [ ] 在真实 CPR `3.70.0` 宿主机安装实测批量导入、手工授权、Worker 2FA 上号与 Team 401 自动原地重登
 - [ ] 后续可选：接入本机 `fingerprint-chromium` 作为 `CPR_LOGIN_CMD` 后端，实现本地可见窗口一键上号（自动接管 `127.0.0.1:1455` 回调）

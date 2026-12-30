@@ -1,4 +1,4 @@
-"""Verify packaged cpr-siwc archive digest, manifest integrity, resources, and ELF architecture."""
+"""Verify packaged cpr-onboard archive digest, manifest integrity, resources, and ELF architecture."""
 import hashlib
 import json
 from pathlib import Path
@@ -24,7 +24,7 @@ digest = hashlib.sha256(package.read_bytes()).hexdigest()
 assert package.with_name(package.name + ".sha256").read_text().split()[0] == digest
 assert package.stat().st_size <= 24 * 1024 * 1024, "package unexpectedly large"
 
-with tempfile.TemporaryDirectory(prefix="cpr-siwc-package-check-") as directory:
+with tempfile.TemporaryDirectory(prefix="cpr-onboard-package-check-") as directory:
     root = Path(directory)
     with tarfile.open(package) as archive:
         for entry in archive:
@@ -34,8 +34,14 @@ with tempfile.TemporaryDirectory(prefix="cpr-siwc-package-check-") as directory:
     manifest = json.loads((root / "plugin.json").read_text())
     for field in ("publisher", "name", "version", "engines", "main", "runtime", "state"):
         assert manifest[field] == source_manifest[field], f"Manifest field differs: {field}"
-    adapter = manifest["contributes"]["upstream_adapter"]
-    assert adapter["version"] == 5 and adapter["stages"] == ["upstream"]
+    contributes = manifest["contributes"]
+    assert contributes.get("management") == {"version": 2}, f"Unexpected management contribution: {contributes}"
+    assert "maintenance" in contributes, f"Missing maintenance contribution: {contributes}"
+    assert manifest["package"]["protocolVersion"] == 9
+    assert manifest["package"]["target"] == {"os": "linux", "architecture": target.split("-")[0]}
+    assert set(manifest["package"]["files"]) == {manifest["main"], *manifest["resources"]}
+    for path, expected in manifest["package"]["files"].items():
+        assert hashlib.sha256((root / path).read_bytes()).hexdigest() == expected, path
     binary = root / manifest["main"]
     assert binary.is_file()
     validate_elf(binary.read_bytes()[:64], target)
