@@ -453,13 +453,42 @@ function toggleProxySelection(id: string) {
     : [...list, id]
 }
 
+async function triggerPrepareRuntime() {
+  error.value = ''
+  pending.value = 'prepare-runtime'
+  try {
+    const res = await api.prepareRuntime()
+    if (data.value) {
+      data.value = { ...data.value, builtinRuntime: res.builtinRuntime }
+    }
+    notice.value = res.builtinRuntime.state === 'ready'
+      ? '内置 2FA 引擎已就绪，可直接点击一键上号。'
+      : res.builtinRuntime.message
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
 async function runWorkerHealthCheck() {
   workerTestMsg.value = ''
   settingsError.value = ''
   pending.value = 'test-worker'
   try {
-    const res = await api.testWorker(settingsDraft.value.workerUrl, settingsDraft.value.workerToken)
-    workerTestMsg.value = `Worker 连通正常（HTTP ${res.status} · ${res.url}）`
+    const res = await api.testWorker(
+      settingsDraft.value.workerUrl,
+      settingsDraft.value.workerToken,
+      settingsDraft.value.workerProxyUrl,
+    )
+    if (res.mode === 'builtin' && res.builtinRuntime) {
+      if (data.value) {
+        data.value = { ...data.value, builtinRuntime: res.builtinRuntime }
+      }
+      workerTestMsg.value = res.builtinRuntime.message
+    } else {
+      workerTestMsg.value = `外部 Worker 连通正常（HTTP ${res.status} · ${res.url}）`
+    }
   } catch (e) {
     settingsError.value = (e as Error).message
   } finally {
@@ -512,6 +541,7 @@ async function clearLogsNow() {
 }
 
 let secTimer: number | undefined
+let runtimePollCounter = 0
 onMounted(() => {
   void loadBootstrap()
   secTimer = window.setInterval(() => {
@@ -520,7 +550,13 @@ onMounted(() => {
     const anyExpired = (data.value?.items ?? []).some(
       i => i.totpRemaining != null && i.totpRemaining - tickOffsetSecs.value <= 0,
     )
-    if (anyExpired && !pending.value) {
+    const isPreparing = data.value?.engineMode !== 'external' && data.value?.builtinRuntime?.state === 'preparing'
+    if (isPreparing) {
+      runtimePollCounter += 1
+    } else {
+      runtimePollCounter = 0
+    }
+    if ((anyExpired || (isPreparing && runtimePollCounter % 2 === 0)) && !pending.value) {
       void loadBootstrap(true)
     }
   }, 1000)
@@ -537,9 +573,35 @@ onUnmounted(() => {
         <div class="title-block">
           <h1>CPR Team 上号</h1>
           <span v-if="data" class="ver-tag">v{{ data.version }}</span>
+          <span
+            v-if="data && data.engineMode === 'external'"
+            class="tag-chip tone-info"
+          >
+            外部 Worker 模式
+          </span>
+          <span
+            v-else-if="data?.builtinRuntime?.state === 'ready'"
+            class="tag-chip tone-green"
+            :title="data.builtinRuntime.message"
+          >
+            ● 内置 2FA 引擎就绪
+          </span>
+          <span
+            v-else-if="data?.builtinRuntime?.state === 'preparing'"
+            class="tag-chip tone-info"
+          >
+            ● {{ data.builtinRuntime.message }}
+          </span>
+          <span
+            v-else-if="data?.builtinRuntime"
+            class="tag-chip tone-warning"
+            :title="data.builtinRuntime.message"
+          >
+            ● 内置引擎未就绪
+          </span>
         </div>
         <p class="subtitle">
-          轻量级 Team 候补池与一键上号：免加密口令、支持 401 自动原地重登（保留分组与代理）、实时 6 位 2FA 手工兜底，SIWC 默认不启用。
+          内置无浏览器 2FA 引擎（安装即用、免配外部 Worker）：免加密口令、Team 401 自动原地重登、实时 6 位 2FA 手工兜底，SIWC 默认不启用。
         </p>
       </div>
       <div class="topbar-actions">
@@ -553,7 +615,7 @@ onUnmounted(() => {
         </ZButton>
         <ZButton :disabled="!!pending" @click="openSettings">
           <template #icon><SettingsIcon :size="15" /></template>
-          配置与 Worker
+          设置
         </ZButton>
         <ZButton :loading="loading" :disabled="!!pending" @click="loadBootstrap()">
           <template #icon><RefreshCw :size="15" /></template>
@@ -561,6 +623,21 @@ onUnmounted(() => {
         </ZButton>
       </div>
     </header>
+
+    <div
+      v-if="data && data.engineMode !== 'external' && data.builtinRuntime && data.builtinRuntime.state === 'unavailable'"
+      class="notice tone-warning"
+      role="status"
+    >
+      <CircleAlert :size="16" />
+      <span>{{ data.builtinRuntime.message }}</span>
+      <div class="notice-actions">
+        <ZButton v-if="data.builtinRuntime.supported" size="small" :loading="pending === 'prepare-runtime'" :disabled="!!pending" @click="triggerPrepareRuntime">
+          重试准备
+        </ZButton>
+        <ZButton size="small" :disabled="!!pending" @click="openSettings">配置代理 / 外部 Worker</ZButton>
+      </div>
+    </div>
 
     <div v-if="notice" class="notice tone-success" role="status">
       <CheckCircle2 :size="16" />
@@ -721,7 +798,7 @@ onUnmounted(() => {
                     type="primary"
                     :loading="pending === `onboard:${item.id}`"
                     :disabled="!!pending || !item.hasPassword"
-                    :title="item.status === 'relogin_needed' ? '调用 Worker 原地重登该 401 账号' : '调用 Worker 一键上号'"
+                    :title="item.status === 'relogin_needed' ? '自动原地重登该 401 账号' : '使用内置 2FA 引擎一键上号'"
                     @click="runWorkerOnboard([item.id])"
                   >
                     <template #icon><Play :size="13" /></template>
@@ -936,23 +1013,26 @@ onUnmounted(() => {
       <div class="dlg-body">
         <div class="step-box">
           <div class="step-title">
-            <span>2FA 登录 Worker（纯 HTTP 无浏览器 / Session Studio）</span>
-            <ZButton size="small" :loading="pending === 'test-worker'" :disabled="!!pending || !settingsDraft.workerUrl.trim()" @click="runWorkerHealthCheck">
-              测试连通
+            <span>2FA 登录引擎（默认内置免配置）</span>
+            <ZButton size="small" :loading="pending === 'test-worker'" :disabled="!!pending" @click="runWorkerHealthCheck">
+              {{ settingsDraft.workerUrl.trim() ? '测试外部 Worker' : '检查 / 准备内置引擎' }}
             </ZButton>
           </div>
+          <p class="dlg-help">
+            留空「外部 Worker URL」即自动使用<b>内置托管无浏览器 2FA 引擎</b>（首次自动下载校验约 75 MB 便携运行包，之后秒就绪，无需额外启动 Worker）。
+          </p>
           <div class="dlg-field">
-            <label class="dlg-label">Worker 登录接口 URL</label>
-            <ZInput v-model="settingsDraft.workerUrl" placeholder="如 http://127.0.0.1:18790/login" />
+            <label class="dlg-label">默认登录 / 下载代理 URL（可选）</label>
+            <ZInput v-model="settingsDraft.workerProxyUrl" placeholder="http://user:pass@host:port 或 socks5://...（直连畅通可留空）" />
           </div>
           <div class="dlg-grid2">
             <div class="dlg-field">
-              <label class="dlg-label">Worker Bearer Token（可选）</label>
-              <ZInput v-model="settingsDraft.workerToken" placeholder="与 Worker 启动密钥一致" />
+              <label class="dlg-label">外部 Worker URL（高级可选，留空用内置）</label>
+              <ZInput v-model="settingsDraft.workerUrl" placeholder="留空即使用内置 2FA 引擎" />
             </div>
             <div class="dlg-field">
-              <label class="dlg-label">默认登录代理 URL（可选）</label>
-              <ZInput v-model="settingsDraft.workerProxyUrl" placeholder="http://user:pass@host:port" />
+              <label class="dlg-label">外部 Worker Token（可选）</label>
+              <ZInput v-model="settingsDraft.workerToken" placeholder="仅配置外部 Worker 时需要" />
             </div>
           </div>
           <div v-if="workerTestMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ workerTestMsg }}</span></div>

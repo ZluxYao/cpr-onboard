@@ -49,7 +49,9 @@ body {
 .notice svg { flex-shrink: 0; margin-top: 0; }
 .notice.tone-success { background: color-mix(in srgb, var(--green) 10%, var(--surface)); border-color: color-mix(in srgb, var(--green) 32%, transparent); color: var(--green-text); }
 .notice.tone-danger { background: color-mix(in srgb, var(--red) 10%, var(--surface)); border-color: color-mix(in srgb, var(--red) 34%, transparent); color: var(--red-text); }
+.notice.tone-warning { background: color-mix(in srgb, var(--orange) 11%, var(--surface)); border-color: color-mix(in srgb, var(--orange) 34%, transparent); color: var(--orange-text); }
 .notice.tone-info { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); border-color: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--accent-text); }
+.notice-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
 .notice-close { margin-left: auto; border: 0; background: transparent; color: inherit; cursor: pointer; opacity: 0.7; padding: 0 4px; font-size: 15px; line-height: 1; }
 .notice-close:hover { opacity: 1; }
 

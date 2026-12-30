@@ -1,5 +1,19 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.2`：内置托管 2FA 登录引擎（安装即用，免部署外部 Worker）
+
+- **需求**：用户反馈希望像 `sub2api-z` 一样内置 Worker，上传插件启用后即可直接一键上号与 401 自动重登，无需额外手工部署外部 Worker。
+- **具体改动与涉及文件**：
+  - [runtime.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/runtime.rs)：新增纯 Rust 内置托管引擎管理器 `BuiltinRuntimeManager`（Linux `x86_64` 启动/打开页面时后台自动从 `ZluxYao/sub2api-z` Release 流式下载固定版本 `0.2.32-z.31` 的 `sub2api-reauth` 便携运行包、实时上报进度、`ring` SHA-256 校验、安全解压并保留权限、执行 `--check` 自检并缓存至 `/tmp/cpr-onboard-reauth-runtime/`）；登录时以 `env_clear()` + 最小安全 `PATH` 与子进程环境变量传递密码/2FA（零命令行明文、90s 超时与 `kill_on_drop`）；
+  - [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/main.rs)：留空 `workerUrl` 时默认自动走内置 2FA 引擎（输出 OAuth 凭据经 CPR `/api/admin/accounts/import` 落库或原地刷新），新增 `POST api/runtime/prepare` 路由，在 `api/bootstrap` 暴露 `engineMode` 与 `builtinRuntime` 实时状态；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue)、[types.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/types.ts)、[api.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/api.ts)、[style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)：顶部新增内置 2FA 引擎状态胶囊（下载准备期间每 2 秒自动刷新进度、失败展示「重试准备」与代理入口），设置弹窗明确标注默认内置免配置、外部 Worker 为高级可选；
+  - 版本递增至 `0.1.2`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)），新增发布说明 [v0.1.2.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.2.md)。
+- **验证**：
+  - 后端：`cargo fmt --check`、`cargo test --locked --offline`（6 项单测含安全解压/路径穿越/TLS 客户端初始化 + 1 项 `host_compatibility`，7/7 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 告警）；
+  - 前端：`pnpm --dir frontend build`（`vue-tsc --noEmit && vite build`，328ms）通过；
+  - 浏览器模拟实测（`127.0.0.1:18799`）：`1440×900` 桌面与 `768×900` 窄屏均确认 `● 内置 2FA 引擎就绪` 胶囊、4 枚顶栏按钮与「设置 → 2FA 登录引擎（默认内置免配置）→ 检查 / 准备内置引擎」交互正常，0 控制台错误、无溢出裁切；
+  - **未验证项**：待 GitHub Actions 构建发布 `v0.1.2` 后，在真实 Linux `x86_64` CPR `3.70.0` 宿主机升级实测首次自动下载解压 `sub2api-reauth`（75 MB）、一键上号与 Team 401 原地重登闭环。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.1`：修复 CPR 私有状态二次写入 `state version conflicts`
 
 - **问题**：用户在真实 CPR `3.70.0` 宿主安装 `v0.1.0` 导入首个 Team 账号后，再次写入状态（保存设置、继续导入、编辑/删除、上号或写日志）报 `state version conflicts`。

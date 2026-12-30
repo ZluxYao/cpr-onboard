@@ -2,6 +2,7 @@
 
 mod engine;
 mod host;
+mod runtime;
 mod store;
 mod totp;
 
@@ -14,6 +15,7 @@ use crate::{
         CreateAccountSettings, complete_oauth, fault, list_groups, list_openai_accounts,
         list_proxies, now_ms, now_secs, set_account_enabled, start_oauth, test_worker_health,
     },
+    runtime::BuiltinRuntimeManager,
     store::{
         EntryStatus, PoolSettings, append_log, load_logs, load_pool, load_settings,
         parse_import_lines, save_logs, save_pool, save_settings, upsert_import_entries,
@@ -37,6 +39,7 @@ use tokio::sync::Mutex;
 
 struct Runtime {
     op_lock: Mutex<()>,
+    builtin: Arc<BuiltinRuntimeManager>,
 }
 
 fn management_registration() -> ManagementRegistration {
@@ -44,6 +47,7 @@ fn management_registration() -> ManagementRegistration {
         ("GET", "api/bootstrap"),
         ("POST", "api/settings"),
         ("POST", "api/worker/test"),
+        ("POST", "api/runtime/prepare"),
         ("POST", "api/pool/import"),
         ("POST", "api/pool/update"),
         ("POST", "api/pool/delete"),
@@ -175,8 +179,16 @@ async fn dispatch_route(
             })
             .count();
 
+        if settings.worker_url.trim().is_empty() {
+            let proxy_opt = (!settings.worker_proxy_url.trim().is_empty())
+                .then(|| settings.worker_proxy_url.trim().to_owned());
+            rt.builtin.ensure_background(proxy_opt, false);
+        }
+
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "engineMode": if settings.worker_url.trim().is_empty() { "builtin" } else { "external" },
+            "builtinRuntime": rt.builtin.status(),
             "settings": settings,
             "summary": {
                 "total": pool.items.len(),
@@ -198,7 +210,27 @@ async fn dispatch_route(
         let next: PoolSettings =
             serde_json::from_value(body).map_err(|e| fault(format!("设置格式无效：{e}")))?;
         let saved = save_settings(host, &next).await?;
-        return Ok(json!({ "ok": true, "settings": saved }));
+        if saved.worker_url.trim().is_empty() {
+            let proxy_opt = (!saved.worker_proxy_url.trim().is_empty())
+                .then(|| saved.worker_proxy_url.trim().to_owned());
+            rt.builtin.ensure_background(proxy_opt, false);
+        }
+        return Ok(json!({
+            "ok": true,
+            "settings": saved,
+            "builtinRuntime": rt.builtin.status(),
+        }));
+    }
+
+    if route == ("POST", "api/runtime/prepare") {
+        let cur = load_settings(host).await?;
+        let proxy_opt = (!cur.worker_proxy_url.trim().is_empty())
+            .then(|| cur.worker_proxy_url.trim().to_owned());
+        rt.builtin.ensure_background(proxy_opt, true);
+        return Ok(json!({
+            "ok": true,
+            "builtinRuntime": rt.builtin.status(),
+        }));
     }
 
     if route == ("POST", "api/worker/test") {
@@ -209,6 +241,24 @@ async fn dispatch_route(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&cur.worker_url);
+        if url.trim().is_empty() {
+            let proxy_opt = body["workerProxyUrl"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (!cur.worker_proxy_url.trim().is_empty())
+                        .then(|| cur.worker_proxy_url.trim().to_owned())
+                });
+            rt.builtin.ensure_background(proxy_opt, true);
+            let st = rt.builtin.status();
+            return Ok(json!({
+                "ok": st.state == "ready",
+                "mode": "builtin",
+                "builtinRuntime": st,
+            }));
+        }
         let token = body["workerToken"]
             .as_str()
             .map(str::trim)
@@ -406,6 +456,7 @@ async fn dispatch_route(
             let email = pool.items[pos].email.clone();
             match execute_entry_via_worker(
                 host,
+                &rt.builtin,
                 &mut pool.items[pos],
                 &settings,
                 &accounts,
@@ -579,7 +630,7 @@ async fn dispatch_route(
 
     if route == ("POST", "api/pool/tick") {
         let _guard = rt.op_lock.lock().await;
-        return run_reconcile_tick(host).await;
+        return run_reconcile_tick(host, &rt.builtin).await;
     }
 
     if route == ("POST", "api/logs/clear") {
@@ -609,7 +660,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let rt = Arc::new(Runtime {
         op_lock: Mutex::new(()),
+        builtin: BuiltinRuntimeManager::new(),
     });
+    // 插件启动即在后台准备内置 2FA 便携引擎（已缓存则 0ms 直接就绪）
+    rt.builtin.ensure_background(None, false);
 
     let rt_mgmt = rt.clone();
     let rt_maint = rt.clone();
@@ -621,7 +675,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rt = rt_maint.clone();
             async move {
                 let _guard = rt.op_lock.lock().await;
-                let _ = run_reconcile_tick(&call.host).await;
+                let _ = run_reconcile_tick(&call.host, &rt.builtin).await;
                 Ok(TypedReply::new(Empty {}))
             }
         })?
@@ -644,6 +698,7 @@ mod tests {
             ("GET", "api/bootstrap"),
             ("POST", "api/settings"),
             ("POST", "api/worker/test"),
+            ("POST", "api/runtime/prepare"),
             ("POST", "api/pool/import"),
             ("POST", "api/pool/update"),
             ("POST", "api/pool/delete"),

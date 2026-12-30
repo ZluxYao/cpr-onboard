@@ -6,6 +6,7 @@ use crate::{
         import_oauth_tokens, list_openai_accounts, list_proxies, now_ms, now_secs,
         set_account_enabled, start_oauth,
     },
+    runtime::BuiltinRuntimeManager,
     store::{
         CredentialEntry, EntryStatus, PoolSettings, PoolSnapshot, append_log, load_pool,
         load_settings, save_pool,
@@ -14,7 +15,7 @@ use crate::{
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 const ONE_HOUR_MS: u64 = 60 * 60 * 1000;
 const MAX_AUTO_ACTIONS_PER_TICK: usize = 2;
@@ -170,9 +171,10 @@ pub fn resolve_worker_proxy(
     None
 }
 
-/// 执行单条凭据的一键上号或 401 原地重登
+/// 执行单条凭据的一键上号或 401 原地重登（默认使用内置托管 2FA 引擎；若配置了外部 Worker 地址则优先走外部 Worker）
 pub async fn execute_entry_via_worker(
     host: &HostClient,
+    runtime: &Arc<BuiltinRuntimeManager>,
     entry: &mut CredentialEntry,
     settings: &PoolSettings,
     accounts: &[CprAccount],
@@ -208,32 +210,56 @@ pub async fn execute_entry_via_worker(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| entry.email.clone());
 
-    let started = start_oauth(host, &acct_name, chosen_proxy_id.as_deref(), reauth_id).await?;
-    let totp_code = if entry.totp_secret.is_empty() {
-        None
-    } else {
-        generate_totp(&entry.totp_secret, now_secs()).map(|(c, _)| c)
-    };
     let worker_proxy = resolve_worker_proxy(entry, settings, chosen_proxy_id.as_deref(), proxies);
+    let use_external = !settings.worker_url.trim().is_empty();
 
-    entry.last_action_at_ms = Some(ts);
-    entry.updated_at_ms = ts;
-
-    let outcome = call_worker_login(
-        host,
-        &settings.worker_url,
-        &settings.worker_token,
-        json!({
-            "authorizeUrl": started.authorization_url,
-            "email": entry.email,
-            "password": entry.password,
-            "totpSecret": entry.totp_secret,
-            "totpCode": totp_code,
-            "proxyUrl": worker_proxy,
-            "mode": if is_relogin { "relogin" } else { "onboard" },
-        }),
-    )
-    .await;
+    let (started_flow_id, outcome) = if use_external {
+        let started = start_oauth(host, &acct_name, chosen_proxy_id.as_deref(), reauth_id).await?;
+        let totp_code = if entry.totp_secret.is_empty() {
+            None
+        } else {
+            generate_totp(&entry.totp_secret, now_secs()).map(|(c, _)| c)
+        };
+        entry.last_action_at_ms = Some(ts);
+        entry.updated_at_ms = ts;
+        let out = call_worker_login(
+            host,
+            &settings.worker_url,
+            &settings.worker_token,
+            json!({
+                "authorizeUrl": started.authorization_url,
+                "email": entry.email,
+                "password": entry.password,
+                "totpSecret": entry.totp_secret,
+                "totpCode": totp_code,
+                "proxyUrl": worker_proxy,
+                "mode": if is_relogin { "relogin" } else { "onboard" },
+            }),
+        )
+        .await;
+        (Some(started.flow_id), out)
+    } else {
+        // 默认内置托管无浏览器 2FA 引擎：未就绪时不计入账号失败次数
+        if runtime.status().state != "ready" {
+            runtime.ensure_background(worker_proxy.clone(), false);
+            let st = runtime.status();
+            return Err(fault(format!(
+                "内置 2FA 引擎准备中（{}），请稍候顶部变为「引擎就绪」后再点一键上号",
+                st.message
+            )));
+        }
+        entry.last_action_at_ms = Some(ts);
+        entry.updated_at_ms = ts;
+        let out = runtime
+            .run_login(
+                &entry.email,
+                &entry.password,
+                &entry.totp_secret,
+                worker_proxy.as_deref(),
+            )
+            .await;
+        (None, out)
+    };
 
     match outcome {
         Ok(res) if res.callback_url.is_some() || res.tokens.is_some() => {
@@ -249,7 +275,10 @@ pub async fn execute_entry_via_worker(
                 })
             };
             let acct_id = if let Some(cb) = res.callback_url {
-                complete_oauth(host, &started.flow_id, &cb, create_cfg).await?
+                let flow_id = started_flow_id
+                    .as_deref()
+                    .ok_or_else(|| fault("缺少 OAuth flowId，无法提交回调"))?;
+                complete_oauth(host, flow_id, &cb, create_cfg).await?
             } else {
                 let tok = res.tokens.unwrap();
                 let doc = if tok.get("accounts").is_some() || tok.get("credentials").is_some() {
@@ -359,9 +388,12 @@ pub async fn execute_entry_via_worker(
 
 /// 后台巡检（及手动「立即巡检 401」）：
 /// 1. 同步 CPR 账号状态，标出 401 待重登账号
-/// 2. 开启 `autoRelogin401` 且配置了 Worker 时，自动原地重登 401 Team 账号（带冷却与失败上限）
+/// 2. 未配外部 Worker 时自动确保内置 2FA 引擎就绪；开启 `autoRelogin401` 且引擎就绪时自动原地重登 401 Team 账号
 /// 3. 开启 `watermarkEnabled` 时，目标分组在线 Team 数低于水位则从候补池自动补位
-pub async fn run_reconcile_tick(host: &HostClient) -> Result<Value, PluginFault> {
+pub async fn run_reconcile_tick(
+    host: &HostClient,
+    runtime: &Arc<BuiltinRuntimeManager>,
+) -> Result<Value, PluginFault> {
     let settings = load_settings(host).await?;
     let mut pool = load_pool(host).await?;
     let accounts = list_openai_accounts(host).await?;
@@ -375,7 +407,15 @@ pub async fn run_reconcile_tick(host: &HostClient) -> Result<Value, PluginFault>
     let mut replenished = 0usize;
     let mut failed = 0usize;
 
-    if !settings.worker_url.trim().is_empty() {
+    let use_external = !settings.worker_url.trim().is_empty();
+    if !use_external {
+        let proxy_opt = (!settings.worker_proxy_url.trim().is_empty())
+            .then(|| settings.worker_proxy_url.trim().to_owned());
+        runtime.ensure_background(proxy_opt, false);
+    }
+    let engine_ready = use_external || runtime.status().state == "ready";
+
+    if engine_ready {
         let proxies = list_proxies(host).await.unwrap_or_default();
         let cooldown_ms = u64::from(settings.relogin_cooldown_minutes) * 60_000;
         let mut actions_done = 0usize;
@@ -401,6 +441,7 @@ pub async fn run_reconcile_tick(host: &HostClient) -> Result<Value, PluginFault>
                 dirty = true;
                 match execute_entry_via_worker(
                     host,
+                    runtime,
                     &mut pool.items[idx],
                     &settings,
                     &accounts,
@@ -453,6 +494,7 @@ pub async fn run_reconcile_tick(host: &HostClient) -> Result<Value, PluginFault>
                 dirty = true;
                 match execute_entry_via_worker(
                     host,
+                    runtime,
                     &mut pool.items[idx],
                     &settings,
                     &accounts,

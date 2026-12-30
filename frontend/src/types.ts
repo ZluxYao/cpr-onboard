@@ -104,8 +104,20 @@ export interface ActivityEvent {
   message: string
 }
 
+export interface BuiltinRuntimeStatus {
+  state: 'idle' | 'preparing' | 'ready' | 'unavailable'
+  version: string
+  message: string
+  downloadedBytes: number
+  totalBytes: number
+  runtimeDir?: string | null
+  supported: boolean
+}
+
 export interface BootstrapData {
   version: string
+  engineMode?: 'builtin' | 'external'
+  builtinRuntime?: BuiltinRuntimeStatus
   settings: PoolSettings
   summary: {
     total: number

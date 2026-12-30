@@ -1,4 +1,4 @@
-import type { BootstrapData, ManualStartResult, PoolSettings } from './types'
+import type { BootstrapData, BuiltinRuntimeStatus, ManualStartResult, PoolSettings } from './types'
 
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
@@ -37,9 +37,11 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
 export const api = {
   bootstrap: () => request<BootstrapData>('GET', 'api/bootstrap'),
   saveSettings: (settings: PoolSettings) =>
-    request<{ ok: boolean; settings: PoolSettings }>('POST', 'api/settings', settings),
-  testWorker: (workerUrl: string, workerToken: string) =>
-    request<{ ok: boolean; url: string; status: number; detail?: Record<string, unknown> }>('POST', 'api/worker/test', { workerUrl, workerToken }),
+    request<{ ok: boolean; settings: PoolSettings; builtinRuntime?: BuiltinRuntimeStatus }>('POST', 'api/settings', settings),
+  prepareRuntime: () =>
+    request<{ ok: boolean; builtinRuntime: BuiltinRuntimeStatus }>('POST', 'api/runtime/prepare', {}),
+  testWorker: (workerUrl: string, workerToken: string, workerProxyUrl?: string) =>
+    request<{ ok: boolean; url?: string; status?: number; mode?: string; builtinRuntime?: BuiltinRuntimeStatus; detail?: Record<string, unknown> }>('POST', 'api/worker/test', { workerUrl, workerToken, workerProxyUrl }),
   importPool: (payload: { text: string; outboundProxyId?: string }) =>
     request<{ ok: boolean; added: number; updated: number; errors: string[] }>('POST', 'api/pool/import', payload),
   updateEntry: (payload: Record<string, unknown>) =>
