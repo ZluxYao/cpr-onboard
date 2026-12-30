@@ -35,8 +35,10 @@ with tempfile.TemporaryDirectory(prefix="cpr-onboard-package-check-") as directo
     for field in ("publisher", "name", "version", "engines", "main", "runtime", "state"):
         assert manifest[field] == source_manifest[field], f"Manifest field differs: {field}"
     contributes = manifest["contributes"]
-    assert contributes.get("management") == {"version": 2}, f"Unexpected management contribution: {contributes}"
-    assert "maintenance" in contributes, f"Missing maintenance contribution: {contributes}"
+    management = contributes["management"]
+    assert management["version"] == 2 and management["stages"] == ["management"], f"Unexpected management contribution: {management}"
+    maintenance = contributes["maintenance"]
+    assert maintenance["version"] == 1 and maintenance["stages"] == ["maintenance"], f"Unexpected maintenance contribution: {maintenance}"
     assert manifest["package"]["protocolVersion"] == 9
     assert manifest["package"]["target"] == {"os": "linux", "architecture": target.split("-")[0]}
     assert set(manifest["package"]["files"]) == {manifest["main"], *manifest["resources"]}
