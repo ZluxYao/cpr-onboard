@@ -1,5 +1,14 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.1`：修复 CPR 私有状态二次写入 `state version conflicts`
+
+- **问题**：用户在真实 CPR `3.70.0` 宿主安装 `v0.1.0` 导入首个 Team 账号后，再次写入状态（保存设置、继续导入、编辑/删除、上号或写日志）报 `state version conflicts`。
+- **根因**：CPR `host::STATE_PUT` 使用乐观锁，`expected_version: None` 仅允许首次创建，记录已存在时必须携带当前 `record.version`。
+- **改动**：
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/host.rs)：`state_put` 写入前读取当前 `state_get` 版本号传入 `expected_version`，并增加最多 3 次并发版本冲突自动重试；
+  - 递增补丁版本至 `0.1.1`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)），新增发布说明 [v0.1.1.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.1.md)。
+- **验证**：`cargo fmt --check`、`cargo test --offline`（6/6 通过）、`cargo clippy --offline --all-targets -- -D warnings`（0 告警）、`pnpm --dir frontend build`（通过）；已推送 `v0.1.1` 触发 GitHub Actions 自动打包发布，待用户升级实测。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.0`：初始化轻量级 Team 一键上号、候补池与 401 自动原地重登插件
 
 - **需求**：用户希望建立独立轻量的 CPR 插件处理 Team 账号一键上号与候补池：SIWC 默认不启用、无需配置加密口令、同时支持 Team 401 自动原地重新登录。

@@ -80,18 +80,32 @@ pub async fn state_put<T: Serialize>(
             "凭据池或日志体积超出单条状态上限（240KB），请先清理旧日志或移除不再使用的凭据",
         ));
     }
-    let r: StatePutResult = meta(
-        host,
-        host::STATE_PUT,
-        StatePutRequest {
-            namespace: ns.into(),
-            key: key.into(),
-            value: encoded,
-            expected_version: None,
-        },
-    )
-    .await?;
-    Ok(r.version)
+    for attempt in 0..3 {
+        let expected_version = state_get(host, ns, key).await?.map(|r| r.version);
+        match meta::<_, StatePutResult>(
+            host,
+            host::STATE_PUT,
+            StatePutRequest {
+                namespace: ns.into(),
+                key: key.into(),
+                value: encoded.clone(),
+                expected_version,
+            },
+        )
+        .await
+        {
+            Ok(r) => return Ok(r.version),
+            Err(err)
+                if attempt < 2
+                    && err.message.to_ascii_lowercase().contains("version")
+                    && err.message.to_ascii_lowercase().contains("conflict") =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(fault("状态写入版本冲突，请重试"))
 }
 
 pub async fn read_all_bounded(body: &mut HostHttpBody, max: usize) -> Result<Vec<u8>, PluginFault> {
