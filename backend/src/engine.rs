@@ -3,7 +3,8 @@
 use crate::{
     host::{
         CprAccount, CprProxy, CreateAccountSettings, call_worker_login, complete_oauth, fault,
-        list_openai_accounts, list_proxies, now_ms, now_secs, set_account_enabled, start_oauth,
+        import_oauth_tokens, list_openai_accounts, list_proxies, now_ms, now_secs,
+        set_account_enabled, start_oauth,
     },
     store::{
         CredentialEntry, EntryStatus, PoolSettings, PoolSnapshot, append_log, load_pool,
@@ -235,8 +236,7 @@ pub async fn execute_entry_via_worker(
     .await;
 
     match outcome {
-        Ok(res) if res.callback_url.is_some() => {
-            let cb = res.callback_url.unwrap();
+        Ok(res) if res.callback_url.is_some() || res.tokens.is_some() => {
             let create_cfg = if is_relogin {
                 None
             } else {
@@ -248,7 +248,23 @@ pub async fn execute_entry_via_worker(
                     concurrency_limit: settings.default_concurrency,
                 })
             };
-            let acct_id = complete_oauth(host, &started.flow_id, &cb, create_cfg).await?;
+            let acct_id = if let Some(cb) = res.callback_url {
+                complete_oauth(host, &started.flow_id, &cb, create_cfg).await?
+            } else {
+                let tok = res.tokens.unwrap();
+                let doc = if tok.get("accounts").is_some() || tok.get("credentials").is_some() {
+                    tok
+                } else {
+                    json!({
+                        "accounts": [{
+                            "name": acct_name,
+                            "type": "oauth",
+                            "credentials": tok,
+                        }]
+                    })
+                };
+                import_oauth_tokens(host, chosen_proxy_id.as_deref(), create_cfg, doc).await?
+            };
             let final_id = if !acct_id.is_empty() {
                 acct_id
             } else {

@@ -71,42 +71,79 @@ def _run_custom_cmd(cmd: str, payload: dict[str, Any], timeout: int) -> dict[str
 
 
 def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+    """Bridges directly into an unpacked sub2api-z reauth-runtime (poxiao33/toSub2)."""
+    import shutil
+    import tempfile
+
     rt = Path(runtime_dir)
-    py_bin = rt / "venv" / "bin" / "python"
-    if not py_bin.is_file():
-        py_bin = Path(sys.executable)
-    runner = rt / "run_single_login.py"
-    if not runner.is_file():
+    tosub2_root = rt / "toSub2" if (rt / "toSub2").is_dir() else rt
+    node_bin = str(rt / "node" / "bin" / "node") if (rt / "node" / "bin" / "node").is_file() else (shutil.which("node") or "node")
+    adapter_py = rt / "openai_codex_oauth_adapter.py"
+    if not adapter_py.is_file():
         return {
             "ok": False,
             "needsHuman": False,
-            "error": f"REAUTH_RUNTIME_DIR ({runtime_dir}) 缺少 run_single_login.py，请检查运行包或改用 CPR_LOGIN_CMD",
+            "error": f"REAUTH_RUNTIME_DIR ({runtime_dir}) 缺少 openai_codex_oauth_adapter.py，请检查运行包或改用 CPR_LOGIN_CMD",
         }
-    env = os.environ.copy()
-    env["CPR_ONBOARD_EMAIL"] = str(payload.get("email") or "")
-    env["CPR_ONBOARD_PASSWORD"] = str(payload.get("password") or "")
-    env["CPR_ONBOARD_TOTP_SECRET"] = str(payload.get("totpSecret") or "")
-    env["CPR_ONBOARD_AUTHORIZE_URL"] = str(payload.get("authorizeUrl") or "")
-    env["CPR_ONBOARD_PROXY_URL"] = str(payload.get("proxyUrl") or "")
-    proc = subprocess.run(
-        [str(py_bin), str(runner)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        timeout=timeout,
-        check=False,
-    )
-    stdout = proc.stdout.decode("utf-8", errors="replace").strip()
-    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-    if stdout:
+    if str(rt) not in sys.path:
+        sys.path.insert(0, str(rt))
+    from openai_codex_oauth_adapter import prepare_codex_runtime  # type: ignore
+
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    totp_secret = str(payload.get("totpSecret") or "").strip()
+    proxy_url = str(payload.get("proxyUrl") or "").strip()
+    with tempfile.TemporaryDirectory(prefix="cpr-onboard-worker-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        out_path = tmp / "oauth.json"
+        diag_path = tmp / "diagnostic.json"
         try:
-            data = json.loads(stdout.splitlines()[-1])
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    err = stderr or stdout or f"reauth-runtime 退出码 {proc.returncode}"
-    return {"ok": False, "needsHuman": _detect_needs_human(err), "error": err[:400]}
+            script = prepare_codex_runtime(tosub2_root, tmp)
+        except Exception as exc:
+            return {"ok": False, "needsHuman": False, "error": f"准备 toSub2 运行环境失败：{exc}"}
+        cmd = [
+            node_bin,
+            str(script),
+            "--email",
+            email,
+            "--output-mode",
+            "sub2api",
+            "--sub2api-out",
+            str(out_path),
+            "--sub2api-name",
+            email,
+        ]
+        if proxy_url:
+            cmd.extend(["--proxy", proxy_url])
+        env = os.environ.copy()
+        env["SUB2API_LOGIN_PASSWORD"] = password
+        if totp_secret:
+            env["SUB2API_LOGIN_TOTP_SECRET"] = totp_secret
+        env["SUB2API_PROTOCOL_DIAGNOSTIC_PATH"] = str(diag_path)
+        env["SUB2API_PROTOCOL_TASK_ID"] = "1"
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+        if out_path.is_file():
+            try:
+                doc = json.loads(out_path.read_text(encoding="utf-8"))
+                return {"ok": True, "tokens": doc}
+            except Exception as exc:
+                return {"ok": False, "needsHuman": False, "error": f"解析输出凭据失败：{exc}"}
+        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        if diag_path.is_file():
+            try:
+                diag = json.loads(diag_path.read_text(encoding="utf-8"))
+                err = str(diag.get("error") or diag.get("stage") or err)
+            except Exception:
+                pass
+        err = err or f"toSub2 退出码 {proc.returncode}"
+        return {"ok": False, "needsHuman": _detect_needs_human(err), "error": err[:400]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -186,7 +223,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             result = {"ok": False, "needsHuman": False, "error": str(exc)[:400]}
 
-        status = 200 if result.get("callbackUrl") or result.get("callback_url") else 422
+        status = (
+            200
+            if result.get("callbackUrl") or result.get("callback_url") or result.get("tokens")
+            else 422
+        )
         self._send_json(status, result)
 
 

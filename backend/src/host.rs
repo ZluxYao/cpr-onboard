@@ -73,7 +73,13 @@ pub async fn state_put<T: Serialize>(
     key: &str,
     value: &T,
 ) -> Result<u64, PluginFault> {
+    const MAX_STATE_BYTES: usize = 240 * 1024;
     let encoded = serde_json::to_value(value).map_err(|_| fault("状态编码失败"))?;
+    if serde_json::to_vec(&encoded).unwrap_or_default().len() > MAX_STATE_BYTES {
+        return Err(fault(
+            "凭据池或日志体积超出单条状态上限（240KB），请先清理旧日志或移除不再使用的凭据",
+        ));
+    }
     let r: StatePutResult = meta(
         host,
         host::STATE_PUT,
@@ -192,7 +198,7 @@ pub async fn list_openai_accounts(host: &HostClient) -> Result<Vec<CprAccount>, 
         let data = admin_json(
             host,
             "GET",
-            &format!("/api/admin/accounts/list?provider=openai&page={page}&pageSize=100"),
+            &format!("/api/admin/accounts?page={page}&pageSize=100"),
             None,
         )
         .await?;
@@ -201,6 +207,9 @@ pub async fn list_openai_accounts(host: &HostClient) -> Result<Vec<CprAccount>, 
             break;
         }
         for a in &items {
+            if a["provider"].as_str() != Some("openai") {
+                continue;
+            }
             let id = a["id"].as_str().unwrap_or_default().to_owned();
             if id.is_empty() {
                 continue;
@@ -253,16 +262,34 @@ pub async fn list_openai_accounts(host: &HostClient) -> Result<Vec<CprAccount>, 
 }
 
 pub async fn list_groups(host: &HostClient) -> Result<Vec<CprGroup>, PluginFault> {
-    let data = admin_json(host, "GET", "/api/admin/groups?page=1&pageSize=200", None).await?;
-    let items = data["items"].as_array().cloned().unwrap_or_default();
-    Ok(items
-        .into_iter()
-        .filter_map(|g| {
-            let id = g["id"].as_str()?.to_owned();
-            let name = g["name"].as_str().unwrap_or(&id).to_owned();
-            Some(CprGroup { id, name })
-        })
-        .collect())
+    let mut out = Vec::new();
+    for page in 1..=20u32 {
+        let data = admin_json(
+            host,
+            "GET",
+            &format!("/api/admin/account-groups/options?page={page}&pageSize=200"),
+            None,
+        )
+        .await?;
+        let items = data["items"].as_array().cloned().unwrap_or_default();
+        if items.is_empty() {
+            break;
+        }
+        for g in &items {
+            if let Some(id) = g["id"].as_str() {
+                let name = g["name"].as_str().unwrap_or(id).to_owned();
+                out.push(CprGroup {
+                    id: id.to_owned(),
+                    name,
+                });
+            }
+        }
+        let total_pages = data["page"]["totalPages"].as_u64().unwrap_or(1);
+        if u64::from(page) >= total_pages || items.len() < 200 {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 pub async fn list_proxies(host: &HostClient) -> Result<Vec<CprProxy>, PluginFault> {
@@ -395,6 +422,43 @@ pub async fn complete_oauth(
     Ok(account_id)
 }
 
+pub async fn import_oauth_tokens(
+    host: &HostClient,
+    outbound_proxy_id: Option<&str>,
+    create_settings: Option<CreateAccountSettings<'_>>,
+    tokens_doc: Value,
+) -> Result<String, PluginFault> {
+    let settings = create_settings.map(|s| {
+        json!({
+            "name": s.name,
+            "notes": if s.notes.trim().is_empty() { Value::Null } else { Value::String(s.notes.trim().to_owned()) },
+            "enabled": true,
+            "concurrencyLimit": s.concurrency_limit,
+            "weight": s.weight.clamp(1, 100),
+            "modelAccess": null,
+            "groupIds": s.group_ids,
+        })
+    });
+    let mut body = json!({
+        "provider": "openai",
+        "data": tokens_doc,
+        "settings": settings,
+    });
+    if let Some(pid) = outbound_proxy_id.filter(|s| !s.is_empty()) {
+        body["outboundProxyId"] = Value::String(pid.to_owned());
+    }
+    let data = admin_json(host, "POST", "/api/admin/accounts/import", Some(body)).await?;
+    let account_id = data["accountIds"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| data["accountId"].as_str())
+        .or_else(|| data["account"]["id"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    Ok(account_id)
+}
+
 pub async fn set_account_enabled(
     host: &HostClient,
     account_id: &str,
@@ -413,13 +477,16 @@ pub async fn set_account_enabled(
 #[derive(Clone, Debug)]
 pub struct WorkerLoginOutcome {
     pub callback_url: Option<String>,
+    pub tokens: Option<Value>,
     pub needs_human: bool,
     pub message: String,
 }
 
 /// 调用外部或本机轻量 2FA 登录 Worker：
 /// POST {worker_url} with JSON `{ authorizeUrl, email, password, totpSecret, totpCode, proxyUrl, mode }`
-/// 期望响应 JSON：`{ ok: true, callbackUrl: "..." }` 或 `{ ok: false, needsHuman: true/false, error: "..." }`
+/// 兼容两种成功响应：
+/// 1) `{ ok: true, callbackUrl: "..." }`（配合 CPR oauth/complete）
+/// 2) `{ ok: true, tokens: { access_token, refresh_token, id_token, ... } }`（兼容 sub2api-z toSub2 输出，经 CPR accounts/import 落库/原地更新）
 pub async fn call_worker_login(
     host: &HostClient,
     worker_url: &str,
@@ -465,11 +532,20 @@ pub async fn call_worker_login(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if (200..300).contains(&resp.status)
-        && let Some(cb) = callback_url
-    {
+    let tokens = parsed
+        .get("tokens")
+        .or_else(|| parsed.get("credentials"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            (parsed["access_token"].as_str().is_some()
+                || parsed["refresh_token"].as_str().is_some())
+            .then(|| parsed.clone())
+        });
+    if (200..300).contains(&resp.status) && (callback_url.is_some() || tokens.is_some()) {
         return Ok(WorkerLoginOutcome {
-            callback_url: Some(cb),
+            callback_url,
+            tokens,
             needs_human: false,
             message: parsed["message"].as_str().unwrap_or("ok").to_owned(),
         });
@@ -490,6 +566,7 @@ pub async fn call_worker_login(
         || lower.contains("human");
     Ok(WorkerLoginOutcome {
         callback_url: None,
+        tokens: None,
         needs_human: human_flag,
         message: err,
     })

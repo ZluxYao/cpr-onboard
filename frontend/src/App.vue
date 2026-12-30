@@ -66,6 +66,10 @@ const editDraft = ref({
 })
 const editError = ref('')
 
+// Delete confirmation modal
+const deleteOpen = ref(false)
+const deleteTargets = ref<CredentialItem[]>([])
+
 // Settings modal
 const settingsOpen = ref(false)
 const settingsDraft = ref<PoolSettings>({
@@ -381,13 +385,22 @@ async function submitEdit() {
   }
 }
 
-async function deleteSelected(ids: string[]) {
+function requestDelete(items: CredentialItem[]) {
+  if (!items.length) return
+  deleteTargets.value = items
+  deleteOpen.value = true
+}
+
+async function confirmDelete() {
+  const ids = deleteTargets.value.map(i => i.id)
   if (!ids.length) return
   error.value = ''
   notice.value = ''
   pending.value = 'delete'
   try {
     const res = await api.deleteEntries(ids)
+    deleteOpen.value = false
+    deleteTargets.value = []
     await loadBootstrap(true)
     notice.value = `已从候补池移除 ${res.deleted} 条凭据（不影响 CPR 中已存在的账号）。`
   } catch (e) {
@@ -626,7 +639,7 @@ onUnmounted(() => {
                 type="danger"
                 size="small"
                 :disabled="!!pending"
-                @click="deleteSelected(selectedIds)"
+                @click="requestDelete((data?.items ?? []).filter(i => selectedIds.includes(i.id)))"
               >
                 <template #icon><Trash2 :size="13" /></template>
                 移出池（{{ selectedIds.length }}）
@@ -721,7 +734,7 @@ onUnmounted(() => {
                   <ZButton size="small" :disabled="!!pending" title="编辑凭据" @click="openEditModal(item)">
                     <template #icon><Pencil :size="13" /></template>
                   </ZButton>
-                  <ZButton size="small" type="danger" :disabled="!!pending" title="从池中移除（不删 CPR 账号）" @click="deleteSelected([item.id])">
+                  <ZButton size="small" type="danger" :disabled="!!pending" title="从池中移除（不删 CPR 账号）" @click="requestDelete([item])">
                     <template #icon><Trash2 :size="13" /></template>
                   </ZButton>
                 </div>
@@ -1025,13 +1038,9 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="switch-row">
-          <div class="switch-row-text">
-            <b>上号后自动联动 SIWC（默认关闭）</b>
-            <span>按轻量级 Team 方案默认仅上原生 Codex OA，需要 SIWC 时请在哨兵或 cpr-siwc 中按需开启。</span>
-          </div>
-          <ZSwitch v-model="settingsDraft.autoBindSiwc" />
-        </div>
+        <p class="dlg-help">
+          按轻量级 Team 方案设计：本插件仅创建或原地刷新原生 Codex OAuth 账号（SIWC 默认不启用；如需双授权请在哨兵或 cpr-siwc 中按需开启）。
+        </p>
       </div>
       <template #footer>
         <div class="dlg-footer-stack">
@@ -1040,6 +1049,25 @@ onUnmounted(() => {
             <ZButton :disabled="!!pending" @click="settingsOpen = false">取消</ZButton>
             <ZButton type="primary" :loading="pending === 'save-settings'" :disabled="!!pending" @click="submitSettings">保存配置</ZButton>
           </div>
+        </div>
+      </template>
+    </ViewportDialog>
+
+    <!-- Delete Confirmation Modal -->
+    <ViewportDialog v-model="deleteOpen" title="确认从候补池移除凭据" width="30rem">
+      <div class="dlg-body">
+        <p class="dlg-help">
+          确定从候补池移除以下 <b>{{ deleteTargets.length }}</b> 条凭据？移除后不会删除 CPR 中已存在的 OpenAI OAuth 账号，仅停止自动 401 重登守护。
+        </p>
+        <div class="pill-row">
+          <span v-for="t in deleteTargets.slice(0, 8)" :key="t.id" class="tag-chip">{{ t.email }}</span>
+          <span v-if="deleteTargets.length > 8" class="tag-chip">等共 {{ deleteTargets.length }} 个</span>
+        </div>
+      </div>
+      <template #footer>
+        <div class="dlg-footer-btns">
+          <ZButton :disabled="!!pending" @click="deleteOpen = false">取消</ZButton>
+          <ZButton type="danger" :loading="pending === 'delete'" :disabled="!!pending" @click="confirmDelete">确认移除</ZButton>
         </div>
       </template>
     </ViewportDialog>
