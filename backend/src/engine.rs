@@ -1,0 +1,555 @@
+//! 核心上号引擎、Team 401 自动原地重登检测与可选水位补位逻辑
+
+use crate::{
+    host::{
+        CprAccount, CprProxy, CreateAccountSettings, call_worker_login, complete_oauth, fault,
+        list_openai_accounts, list_proxies, now_ms, now_secs, set_account_enabled, start_oauth,
+    },
+    store::{
+        CredentialEntry, EntryStatus, PoolSettings, PoolSnapshot, append_log, load_pool,
+        load_settings, save_pool,
+    },
+    totp::generate_totp,
+};
+use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const ONE_HOUR_MS: u64 = 60 * 60 * 1000;
+const MAX_AUTO_ACTIONS_PER_TICK: usize = 2;
+
+/// 判定 CPR 中的 OpenAI 账号是否处于 401 / 凭据失效需要自动重新登录的状态。
+/// 明确排除限流（rate_limited）、额度暂停/耗尽（quota_paused / quota_exhausted）。
+pub fn is_account_401_expired(acct: &CprAccount) -> bool {
+    if matches!(
+        acct.status.as_str(),
+        "rate_limited" | "quota_paused" | "quota_exhausted"
+    ) {
+        return false;
+    }
+    if acct
+        .error_reason
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("credential_expired"))
+    {
+        return true;
+    }
+    if acct.status == "error"
+        && let Some(msg) = acct.error_message.as_deref()
+    {
+        let lower = msg.to_ascii_lowercase();
+        return lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("token_revoked")
+            || lower.contains("token_expired")
+            || lower.contains("invalid_grant")
+            || lower.contains("refresh_token_reused")
+            || lower.contains("account_deactivated")
+            || lower.contains("credential_expired");
+    }
+    false
+}
+
+pub fn is_team_plan(plan: Option<&str>) -> bool {
+    let Some(raw) = plan else {
+        return false;
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    norm.contains("team") || norm.contains("business") || norm.contains("enterprise")
+}
+
+/// 同步候补池与 CPR 账号映射关系（按 ID 或邮箱自动关联，并同步 401 待重登状态）
+pub fn sync_pool_with_cpr(pool: &mut PoolSnapshot, accounts: &[CprAccount]) -> bool {
+    let mut by_id: BTreeMap<&str, &CprAccount> = BTreeMap::new();
+    let mut by_email: BTreeMap<String, &CprAccount> = BTreeMap::new();
+    for a in accounts {
+        by_id.insert(a.id.as_str(), a);
+        if let Some(email) = a.email.as_deref() {
+            by_email.insert(email.to_ascii_lowercase(), a);
+        }
+    }
+
+    let mut dirty = false;
+    for entry in &mut pool.items {
+        if entry.status == EntryStatus::Disabled {
+            continue;
+        }
+        let matched = entry
+            .cpr_account_id
+            .as_deref()
+            .and_then(|id| by_id.get(id).copied())
+            .or_else(|| by_email.get(&entry.email.to_ascii_lowercase()).copied());
+
+        if let Some(acct) = matched {
+            if entry.cpr_account_id.as_deref() != Some(acct.id.as_str()) {
+                entry.cpr_account_id = Some(acct.id.clone());
+                dirty = true;
+            }
+            if is_account_401_expired(acct) {
+                if entry.status != EntryStatus::ReloginNeeded
+                    && entry.status != EntryStatus::NeedsHuman
+                {
+                    entry.status = EntryStatus::ReloginNeeded;
+                    entry.last_error = acct
+                        .error_message
+                        .clone()
+                        .or_else(|| acct.error_reason.clone())
+                        .or_else(|| Some("CPR 账号 401 凭据失效，等待自动重登".into()));
+                    dirty = true;
+                }
+            } else if acct.enabled && acct.status != "error" && entry.status != EntryStatus::Online
+            {
+                entry.status = EntryStatus::Online;
+                entry.last_error = None;
+                entry.consecutive_failures = 0;
+                dirty = true;
+            }
+        } else if entry.cpr_account_id.is_some() {
+            // CPR 账号已被手动删除，回到候补状态（保留凭据随时可重新上号）
+            entry.cpr_account_id = None;
+            if matches!(
+                entry.status,
+                EntryStatus::Online | EntryStatus::ReloginNeeded
+            ) {
+                entry.status = EntryStatus::Standby;
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
+/// 为新号挑选负载最低的 CPR 出口代理
+pub fn pick_outbound_proxy(
+    entry: &CredentialEntry,
+    settings: &PoolSettings,
+    proxies: &[CprProxy],
+) -> Option<String> {
+    if let Some(pid) = entry.outbound_proxy_id.as_deref().filter(|s| !s.is_empty())
+        && proxies.iter().any(|p| p.id == pid && p.enabled)
+    {
+        return Some(pid.to_owned());
+    }
+    let enabled_defaults: Vec<&CprProxy> = settings
+        .default_proxy_ids
+        .iter()
+        .filter_map(|id| proxies.iter().find(|p| p.id == *id && p.enabled))
+        .collect();
+    if let Some(best) = enabled_defaults.into_iter().min_by_key(|p| p.account_count) {
+        return Some(best.id.clone());
+    }
+    None
+}
+
+/// 决定传给 2FA Worker 的登录代理 URL：单号指定 > 设置默认 Worker 代理 > 无认证 CPR 代理 endpoint
+pub fn resolve_worker_proxy(
+    entry: &CredentialEntry,
+    settings: &PoolSettings,
+    chosen_proxy_id: Option<&str>,
+    proxies: &[CprProxy],
+) -> Option<String> {
+    if let Some(u) = entry
+        .worker_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(u.to_owned());
+    }
+    if !settings.worker_proxy_url.trim().is_empty() {
+        return Some(settings.worker_proxy_url.trim().to_owned());
+    }
+    if let Some(pid) = chosen_proxy_id
+        && let Some(p) = proxies.iter().find(|p| p.id == pid && p.enabled)
+        && !p.has_authentication
+        && !p.endpoint.trim().is_empty()
+    {
+        return Some(p.endpoint.trim().to_owned());
+    }
+    None
+}
+
+/// 执行单条凭据的一键上号或 401 原地重登
+pub async fn execute_entry_via_worker(
+    host: &HostClient,
+    entry: &mut CredentialEntry,
+    settings: &PoolSettings,
+    accounts: &[CprAccount],
+    proxies: &[CprProxy],
+    trigger_kind: &str,
+) -> Result<Value, PluginFault> {
+    let ts = now_ms();
+    if entry.password.trim().is_empty() {
+        return Err(fault(format!(
+            "{} 缺少登录密码，无法自动上号（可使用手工授权）",
+            entry.email
+        )));
+    }
+
+    let existing = entry
+        .cpr_account_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|a| a.id == id))
+        .or_else(|| {
+            accounts.iter().find(|a| {
+                a.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&entry.email))
+            })
+        });
+    let is_relogin = existing.is_some();
+    let reauth_id = existing.map(|a| a.id.as_str());
+    let chosen_proxy_id = existing
+        .and_then(|a| a.outbound_proxy_id.clone())
+        .or_else(|| pick_outbound_proxy(entry, settings, proxies));
+    let acct_name = existing
+        .map(|a| a.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| entry.email.clone());
+
+    let started = start_oauth(host, &acct_name, chosen_proxy_id.as_deref(), reauth_id).await?;
+    let totp_code = if entry.totp_secret.is_empty() {
+        None
+    } else {
+        generate_totp(&entry.totp_secret, now_secs()).map(|(c, _)| c)
+    };
+    let worker_proxy = resolve_worker_proxy(entry, settings, chosen_proxy_id.as_deref(), proxies);
+
+    entry.last_action_at_ms = Some(ts);
+    entry.updated_at_ms = ts;
+
+    let outcome = call_worker_login(
+        host,
+        &settings.worker_url,
+        &settings.worker_token,
+        json!({
+            "authorizeUrl": started.authorization_url,
+            "email": entry.email,
+            "password": entry.password,
+            "totpSecret": entry.totp_secret,
+            "totpCode": totp_code,
+            "proxyUrl": worker_proxy,
+            "mode": if is_relogin { "relogin" } else { "onboard" },
+        }),
+    )
+    .await;
+
+    match outcome {
+        Ok(res) if res.callback_url.is_some() => {
+            let cb = res.callback_url.unwrap();
+            let create_cfg = if is_relogin {
+                None
+            } else {
+                Some(CreateAccountSettings {
+                    name: &acct_name,
+                    notes: &entry.notes,
+                    group_ids: &settings.target_group_ids,
+                    weight: settings.default_weight,
+                    concurrency_limit: settings.default_concurrency,
+                })
+            };
+            let acct_id = complete_oauth(host, &started.flow_id, &cb, create_cfg).await?;
+            let final_id = if !acct_id.is_empty() {
+                acct_id
+            } else {
+                reauth_id.unwrap_or_default().to_owned()
+            };
+            if is_relogin && !final_id.is_empty() {
+                let _ = set_account_enabled(host, &final_id, true).await;
+                entry.relogin_count = entry.relogin_count.saturating_add(1);
+            }
+            if !final_id.is_empty() {
+                entry.cpr_account_id = Some(final_id.clone());
+            }
+            if entry.outbound_proxy_id.is_none() {
+                entry.outbound_proxy_id = chosen_proxy_id;
+            }
+            entry.status = EntryStatus::Online;
+            entry.last_error = None;
+            entry.consecutive_failures = 0;
+            entry.last_success_at_ms = Some(now_ms());
+            entry.updated_at_ms = now_ms();
+
+            let msg = if is_relogin {
+                format!(
+                    "401 原地重登成功（第 {} 次，保留原分组与代理）",
+                    entry.relogin_count
+                )
+            } else {
+                "一键上号成功并已加入目标分组".into()
+            };
+            append_log(
+                host,
+                now_ms(),
+                trigger_kind,
+                &entry.email,
+                entry.cpr_account_id.clone(),
+                true,
+                &msg,
+            )
+            .await;
+
+            Ok(json!({
+                "ok": true,
+                "mode": if is_relogin { "relogin" } else { "onboard" },
+                "accountId": entry.cpr_account_id,
+                "message": msg,
+            }))
+        }
+        Ok(res) => {
+            entry.last_error = Some(res.message.clone());
+            if res.needs_human {
+                entry.status = EntryStatus::NeedsHuman;
+            } else {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.consecutive_failures >= settings.max_consecutive_failures {
+                    entry.status = EntryStatus::NeedsHuman;
+                }
+            }
+            entry.updated_at_ms = now_ms();
+            append_log(
+                host,
+                now_ms(),
+                trigger_kind,
+                &entry.email,
+                entry.cpr_account_id.clone(),
+                false,
+                &res.message,
+            )
+            .await;
+            Err(fault(res.message))
+        }
+        Err(err) => {
+            entry.last_error = Some(err.message.clone());
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= settings.max_consecutive_failures {
+                entry.status = EntryStatus::NeedsHuman;
+            }
+            entry.updated_at_ms = now_ms();
+            append_log(
+                host,
+                now_ms(),
+                trigger_kind,
+                &entry.email,
+                entry.cpr_account_id.clone(),
+                false,
+                &err.message,
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+/// 后台巡检（及手动「立即巡检 401」）：
+/// 1. 同步 CPR 账号状态，标出 401 待重登账号
+/// 2. 开启 `autoRelogin401` 且配置了 Worker 时，自动原地重登 401 Team 账号（带冷却与失败上限）
+/// 3. 开启 `watermarkEnabled` 时，目标分组在线 Team 数低于水位则从候补池自动补位
+pub async fn run_reconcile_tick(host: &HostClient) -> Result<Value, PluginFault> {
+    let settings = load_settings(host).await?;
+    let mut pool = load_pool(host).await?;
+    let accounts = list_openai_accounts(host).await?;
+    let mut dirty = sync_pool_with_cpr(&mut pool, &accounts);
+
+    let now = now_ms();
+    pool.recent_replenish_ms
+        .retain(|&t| now.saturating_sub(t) < ONE_HOUR_MS);
+
+    let mut relogged = 0usize;
+    let mut replenished = 0usize;
+    let mut failed = 0usize;
+
+    if !settings.worker_url.trim().is_empty() {
+        let proxies = list_proxies(host).await.unwrap_or_default();
+        let cooldown_ms = u64::from(settings.relogin_cooldown_minutes) * 60_000;
+        let mut actions_done = 0usize;
+
+        // 阶段 1：Team 401 自动原地重登
+        if settings.auto_relogin_401 {
+            for idx in 0..pool.items.len() {
+                if actions_done >= MAX_AUTO_ACTIONS_PER_TICK {
+                    break;
+                }
+                let eligible = {
+                    let e = &pool.items[idx];
+                    e.status == EntryStatus::ReloginNeeded
+                        && !e.password.trim().is_empty()
+                        && e.consecutive_failures < settings.max_consecutive_failures
+                        && e.last_action_at_ms
+                            .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
+                };
+                if !eligible {
+                    continue;
+                }
+                actions_done += 1;
+                dirty = true;
+                match execute_entry_via_worker(
+                    host,
+                    &mut pool.items[idx],
+                    &settings,
+                    &accounts,
+                    &proxies,
+                    "auto_relogin_401",
+                )
+                .await
+                {
+                    Ok(_) => relogged += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+
+        // 阶段 2：可选水位自动补位（默认关闭）
+        if settings.watermark_enabled
+            && settings.min_online_teams > 0
+            && actions_done < MAX_AUTO_ACTIONS_PER_TICK
+        {
+            let online_teams = accounts
+                .iter()
+                .filter(|a| {
+                    a.enabled
+                        && a.status != "error"
+                        && !is_account_401_expired(a)
+                        && is_team_plan(a.plan_type.as_deref())
+                        && (settings.target_group_ids.is_empty()
+                            || a.group_ids
+                                .iter()
+                                .any(|g| settings.target_group_ids.contains(g)))
+                })
+                .count() as u32;
+            let mut deficit = settings.min_online_teams.saturating_sub(online_teams);
+            while deficit > 0
+                && actions_done < MAX_AUTO_ACTIONS_PER_TICK
+                && (pool.recent_replenish_ms.len() as u32) < settings.max_replenish_per_hour
+            {
+                let next_idx = pool.items.iter().position(|e| {
+                    e.status == EntryStatus::Standby
+                        && e.cpr_account_id.is_none()
+                        && !e.password.trim().is_empty()
+                        && e.consecutive_failures < settings.max_consecutive_failures
+                        && e.last_action_at_ms
+                            .is_none_or(|t| now.saturating_sub(t) >= cooldown_ms)
+                });
+                let Some(idx) = next_idx else {
+                    break;
+                };
+                actions_done += 1;
+                dirty = true;
+                match execute_entry_via_worker(
+                    host,
+                    &mut pool.items[idx],
+                    &settings,
+                    &accounts,
+                    &proxies,
+                    "watermark_replenish",
+                )
+                .await
+                {
+                    Ok(_) => {
+                        pool.recent_replenish_ms.push(now_ms());
+                        replenished += 1;
+                        deficit = deficit.saturating_sub(1);
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if dirty {
+        save_pool(host, &pool).await?;
+    }
+
+    let need_relogin_count = pool
+        .items
+        .iter()
+        .filter(|e| e.status == EntryStatus::ReloginNeeded)
+        .count();
+    Ok(json!({
+        "ok": true,
+        "relogged": relogged,
+        "replenished": replenished,
+        "failed": failed,
+        "needReloginCount": need_relogin_count,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_acct(status: &str, reason: Option<&str>, msg: Option<&str>, enabled: bool) -> CprAccount {
+        CprAccount {
+            id: "acc_1".into(),
+            name: "0-0-team5x-a".into(),
+            email: Some("team@example.com".into()),
+            plan_type: Some("self_serve_business_prolite".into()),
+            status: status.into(),
+            error_reason: reason.map(str::to_owned),
+            error_message: msg.map(str::to_owned),
+            enabled,
+            weight: 100,
+            outbound_proxy_id: None,
+            outbound_proxy_name: None,
+            outbound_proxy_endpoint: None,
+            group_ids: vec!["grp_1".into()],
+            group_names: vec!["正常".into()],
+        }
+    }
+
+    #[test]
+    fn detects_401_expired_and_ignores_rate_limit_or_quota_pause() {
+        assert!(is_account_401_expired(&mk_acct(
+            "error",
+            Some("credential_expired"),
+            None,
+            false
+        )));
+        assert!(is_account_401_expired(&mk_acct(
+            "error",
+            None,
+            Some("HTTP 401 token_revoked"),
+            false
+        )));
+        assert!(!is_account_401_expired(&mk_acct(
+            "quota_paused",
+            Some("credential_expired"),
+            None,
+            true
+        )));
+        assert!(!is_account_401_expired(&mk_acct(
+            "rate_limited",
+            None,
+            Some("429 too many requests"),
+            true
+        )));
+        assert!(!is_account_401_expired(&mk_acct(
+            "normal", None, None, true
+        )));
+    }
+
+    #[test]
+    fn sync_links_by_email_and_flips_401_to_relogin_needed() {
+        let mut pool = PoolSnapshot {
+            items: vec![CredentialEntry {
+                id: "c1".into(),
+                email: "TEAM@example.com".into(),
+                password: "pw".into(),
+                status: EntryStatus::Standby,
+                ..Default::default()
+            }],
+            recent_replenish_ms: vec![],
+        };
+        let acct = mk_acct("error", Some("credential_expired"), Some("401"), false);
+        assert!(sync_pool_with_cpr(&mut pool, &[acct]));
+        assert_eq!(pool.items[0].cpr_account_id.as_deref(), Some("acc_1"));
+        assert_eq!(pool.items[0].status, EntryStatus::ReloginNeeded);
+
+        let recovered = mk_acct("normal", None, None, true);
+        assert!(sync_pool_with_cpr(&mut pool, &[recovered]));
+        assert_eq!(pool.items[0].status, EntryStatus::Online);
+    }
+}

@@ -1,0 +1,20 @@
+# CPR Team 上号（`cpr-onboard`）开发日志
+
+## 2026-12-31 (Asia/Shanghai) — `v0.1.0`：初始化轻量级 Team 一键上号、候补池与 401 自动原地重登插件
+
+- **需求**：用户希望建立独立轻量的 CPR 插件处理 Team 账号一键上号与候补池：SIWC 默认不启用、无需配置加密口令、同时支持 Team 401 自动原地重新登录。
+- **具体改动与涉及文件**：
+  - [plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)：声明 `personal.cpr-onboard`（`management` v2 + `maintenance`，零 `secretFields` 免加密口令配置，对齐 CPR `3.70.0`）；
+  - [totp.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/totp.rs)：纯 Rust RFC 6238 HMAC-SHA1 6 位 TOTP 生成器（支持 Base32 与 `otpauth://` 解析，含 RFC 测试向量单测）；
+  - [store.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/store.rs)：`PoolSettings`（`autoRelogin401: true`、`watermarkEnabled: false`、`autoBindSiwc: false`、`defaultWeight: 100`）、`CredentialEntry`、`ActivityEvent` 及批量多分隔符导入解析；
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/host.rs)：封装 CPR 官方 `/api/admin/accounts/oauth/{start,complete}`、`list`、`batch-update`、`/api/admin/groups`、`/api/admin/proxies` 及轻量 Worker `POST /login` / `GET /health` 调用；
+  - [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs)：401/凭据失效精准判定（排除限流/额度暂停）、CPR 邮箱自动关联同步、Worker 一键上号与 401 原地重登（保留原分组/代理/权重并恢复启用）、后台巡检冷却与失败上限护栏及可选水位补位；
+  - [main.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/main.rs)：注册 12 条管理路由与 `RECONCILE` 后台巡检；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue)、[style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)、[api.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/api.ts)、[types.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/types.ts)：构建对齐 `cpr-sentinel`/`cpr-siwc` 风格的 Vue 3 管理页（KPI 筛选卡、凭据池与日志双标签、实时 6 位 2FA 倒计时一键复制、批量导入、手工授权兜底与配置弹窗）；
+  - [worker/server.py](file:///Users/zlux/subPlugin/cpr-onboard/worker/server.py) & [worker/README.md](file:///Users/zlux/subPlugin/cpr-onboard/worker/README.md)：配套零依赖 Python 轻量 HTTP Worker（支持 `CPR_LOGIN_CMD` 与 `REAUTH_RUNTIME_DIR` 两种执行后端）；
+  - 打包与 CI：[scripts/package.sh](file:///Users/zlux/subPlugin/cpr-onboard/scripts/package.sh)、[.github/workflows/build.yml](file:///Users/zlux/subPlugin/cpr-onboard/.github/workflows/build.yml)、[host_compatibility.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/tests/host_compatibility.rs)。
+- **验证**：
+  - 后端：`cargo test --offline`（5 项单测 + 1 项 `host_compatibility`，6/6 通过）、`cargo clippy --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过；
+  - 前端：`pnpm install --frozen-lockfile && pnpm build`（`vue-tsc --noEmit && vite build`）通过；
+  - 脚本：`python3 -m py_compile worker/server.py` 与 `bash -n scripts/package.sh worker/start.sh` 通过。
+- **未验证项**：待创建远程 GitHub 仓库推送发包并在真实 CPR `3.70.0` 宿主机安装 `v0.1.0` 实测界面渲染、手工授权、Worker 连通与 Team 401 原地重登闭环。

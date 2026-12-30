@@ -1,0 +1,134 @@
+export interface PluginBridge {
+  version: number
+  theme: string
+  request(input: {
+    method: string
+    path: string
+    query?: string
+    contentType?: string
+    body?: string
+  }): Promise<{
+    status: number
+    contentType: string
+    body: ArrayBuffer
+  }>
+}
+
+declare global {
+  interface Window {
+    codexProxyPlugin?: PluginBridge
+  }
+}
+
+export type EntryStatus = 'standby' | 'online' | 'relogin_needed' | 'needs_human' | 'disabled'
+
+export interface PoolSettings {
+  workerUrl: string
+  workerToken: string
+  workerProxyUrl: string
+  targetGroupIds: string[]
+  defaultProxyIds: string[]
+  defaultWeight: number
+  defaultConcurrency: number | null
+  autoRelogin401: boolean
+  reloginCooldownMinutes: number
+  maxConsecutiveFailures: number
+  watermarkEnabled: boolean
+  minOnlineTeams: number
+  maxReplenishPerHour: number
+  autoBindSiwc: boolean
+}
+
+export interface CprAccount {
+  id: string
+  name: string
+  email?: string | null
+  planType?: string | null
+  status: string
+  errorReason?: string | null
+  errorMessage?: string | null
+  enabled: boolean
+  weight: number
+  outboundProxyId?: string | null
+  outboundProxyName?: string | null
+  outboundProxyEndpoint?: string | null
+  groupIds: string[]
+  groupNames: string[]
+}
+
+export interface CredentialItem {
+  id: string
+  email: string
+  hasPassword: boolean
+  hasTotp: boolean
+  totpCode?: string | null
+  totpRemaining?: number | null
+  outboundProxyId?: string | null
+  workerProxyUrl?: string | null
+  notes: string
+  status: EntryStatus
+  cprAccountId?: string | null
+  cprAccount?: CprAccount | null
+  is401?: boolean
+  lastActionAtMs?: number | null
+  lastSuccessAtMs?: number | null
+  lastError?: string | null
+  consecutiveFailures: number
+  reloginCount: number
+  createdAtMs: number
+  updatedAtMs: number
+}
+
+export interface CprGroup {
+  id: string
+  name: string
+}
+
+export interface CprProxy {
+  id: string
+  name: string
+  endpoint: string
+  enabled: boolean
+  hasAuthentication: boolean
+  country?: string | null
+  accountCount: number
+}
+
+export interface ActivityEvent {
+  id: string
+  atMs: number
+  kind: string
+  email: string
+  accountId?: string | null
+  ok: boolean
+  message: string
+}
+
+export interface BootstrapData {
+  version: string
+  settings: PoolSettings
+  summary: {
+    total: number
+    online: number
+    standby: number
+    reloginNeeded: number
+    needsHuman: number
+    cpr401Unmanaged: number
+  }
+  items: CredentialItem[]
+  groups: CprGroup[]
+  proxies: CprProxy[]
+  logs: ActivityEvent[]
+}
+
+export interface ManualStartResult {
+  flowId: string
+  authorizationUrl: string
+  expiresAt?: string | null
+  isRelogin: boolean
+  outboundProxyId?: string | null
+  email: string
+  password: string
+  totpCode?: string | null
+  totpRemaining?: number | null
+}

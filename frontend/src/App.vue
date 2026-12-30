@@ -1,0 +1,1047 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { ZButton } from '@codex-proxy/ui/button'
+import { ZCheckbox } from '@codex-proxy/ui/checkbox'
+import { ZInput } from '@codex-proxy/ui/input'
+import { ZSelect } from '@codex-proxy/ui/select'
+import { ZSwitch } from '@codex-proxy/ui/switch'
+import {
+  CheckCircle2,
+  CircleAlert,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  ScrollText,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Trash2,
+  Zap,
+} from '@lucide/vue'
+import ViewportDialog from './components/ViewportDialog.vue'
+import { api } from './api'
+import { copyText, selectElementText } from './clipboard'
+import type { BootstrapData, CredentialItem, EntryStatus, ManualStartResult, PoolSettings } from './types'
+
+const data = ref<BootstrapData | null>(null)
+const loading = ref(false)
+const pending = ref('')
+const notice = ref('')
+const error = ref('')
+const tab = ref<'pool' | 'logs'>('pool')
+const keyword = ref('')
+const statusFilter = ref<'all' | EntryStatus>('all')
+const selectedIds = ref<string[]>([])
+const copiedKey = ref('')
+const tickOffsetSecs = ref(0)
+
+// Batch import modal
+const importOpen = ref(false)
+const importText = ref('')
+const importProxyId = ref('')
+const importError = ref('')
+
+// Manual auth / relogin fallback modal
+const manualOpen = ref(false)
+const manualItem = ref<CredentialItem | null>(null)
+const manualProxyId = ref('')
+const manualFlow = ref<ManualStartResult | null>(null)
+const manualCallback = ref('')
+const manualError = ref('')
+
+// Edit entry modal
+const editOpen = ref(false)
+const editDraft = ref({
+  id: '',
+  email: '',
+  password: '',
+  totpSecret: '',
+  outboundProxyId: '',
+  workerProxyUrl: '',
+  notes: '',
+  status: 'standby' as EntryStatus,
+})
+const editError = ref('')
+
+// Settings modal
+const settingsOpen = ref(false)
+const settingsDraft = ref<PoolSettings>({
+  workerUrl: '',
+  workerToken: '',
+  workerProxyUrl: '',
+  targetGroupIds: [],
+  defaultProxyIds: [],
+  defaultWeight: 100,
+  defaultConcurrency: null,
+  autoRelogin401: true,
+  reloginCooldownMinutes: 30,
+  maxConsecutiveFailures: 3,
+  watermarkEnabled: false,
+  minOnlineTeams: 0,
+  maxReplenishPerHour: 5,
+  autoBindSiwc: false,
+})
+const settingsWeightInput = ref('100')
+const settingsConcInput = ref('')
+const settingsCooldownInput = ref('30')
+const settingsMaxFailInput = ref('3')
+const settingsMinOnlineInput = ref('0')
+const settingsMaxHourInput = ref('5')
+const settingsError = ref('')
+const workerTestMsg = ref('')
+
+const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+const proxyOptions = computed(() => {
+  const list = data.value?.proxies ?? []
+  return [
+    { value: '', label: '自动 / 跟随设置' },
+    ...list.map(p => ({
+      value: p.id,
+      label: `${p.country ? `[${p.country}] ` : ''}${p.name}${p.enabled ? '' : ' [已停用]'}`,
+    })),
+  ]
+})
+
+const filteredItems = computed(() => {
+  const rows = data.value?.items ?? []
+  const kw = keyword.value.trim().toLowerCase()
+  return [...rows]
+    .filter(item => {
+      if (statusFilter.value !== 'all' && item.status !== statusFilter.value) return false
+      if (!kw) return true
+      const hay = [
+        item.email,
+        item.notes,
+        item.cprAccount?.name,
+        item.cprAccount?.outboundProxyName,
+        ...(item.cprAccount?.groupNames ?? []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(kw)
+    })
+    .sort((a, b) => {
+      const rank = (s: EntryStatus) =>
+        s === 'relogin_needed' ? 0 : s === 'needs_human' ? 1 : s === 'standby' ? 2 : s === 'online' ? 3 : 4
+      const rDiff = rank(a.status) - rank(b.status)
+      if (rDiff !== 0) return rDiff
+      return collator.compare(a.email, b.email)
+    })
+})
+
+const allFilteredSelected = computed(() => {
+  if (!filteredItems.value.length) return false
+  return filteredItems.value.every(i => selectedIds.value.includes(i.id))
+})
+
+function toggleSelectAll(checked: boolean) {
+  if (checked) {
+    selectedIds.value = Array.from(new Set([...selectedIds.value, ...filteredItems.value.map(i => i.id)]))
+  } else {
+    const visible = new Set(filteredItems.value.map(i => i.id))
+    selectedIds.value = selectedIds.value.filter(id => !visible.has(id))
+  }
+}
+
+function toggleSelectOne(id: string, checked: boolean) {
+  selectedIds.value = checked
+    ? Array.from(new Set([...selectedIds.value, id]))
+    : selectedIds.value.filter(x => x !== id)
+}
+
+function statusMeta(item: CredentialItem): { text: string; tone: string } {
+  switch (item.status) {
+    case 'online':
+      return { text: '已在线', tone: 'tone-green' }
+    case 'relogin_needed':
+      return { text: '401 需重登', tone: 'tone-danger' }
+    case 'needs_human':
+      return { text: '需人工介入', tone: 'tone-warning' }
+    case 'disabled':
+      return { text: '已停用', tone: '' }
+    default:
+      return { text: '候补待上号', tone: 'tone-info' }
+  }
+}
+
+function proxyNameOf(item: CredentialItem): string {
+  if (item.cprAccount?.outboundProxyName) return item.cprAccount.outboundProxyName
+  if (item.outboundProxyId) {
+    const p = data.value?.proxies.find(x => x.id === item.outboundProxyId)
+    if (p) return p.name
+  }
+  return '自动分配 / 直连'
+}
+
+function formatTime(ms?: number | null): string {
+  if (!ms) return '—'
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}
+
+function totpCountdown(rem?: number | null): number | null {
+  if (rem == null) return null
+  const left = rem - tickOffsetSecs.value
+  return left > 0 ? left : 0
+}
+
+async function copyField(key: string, val?: string | null) {
+  if (!val) return
+  const ok = await copyText(val)
+  if (ok) {
+    copiedKey.value = key
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = ''
+    }, 1800)
+  } else {
+    error.value = '复制失败，请手动选中文本复制。'
+  }
+}
+
+async function loadBootstrap(silent = false) {
+  if (!silent) loading.value = true
+  error.value = ''
+  try {
+    data.value = await api.bootstrap()
+    tickOffsetSecs.value = 0
+    const existing = new Set((data.value?.items ?? []).map(i => i.id))
+    selectedIds.value = selectedIds.value.filter(id => existing.has(id))
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    if (!silent) loading.value = false
+  }
+}
+
+async function runTickNow() {
+  error.value = ''
+  notice.value = ''
+  pending.value = 'tick'
+  try {
+    const res = await api.tickNow()
+    await loadBootstrap(true)
+    notice.value = `巡检完成：401 自动重登 ${res.relogged} 个、水位补位 ${res.replenished} 个、失败 ${res.failed} 个（当前待重登 ${res.needReloginCount} 个）。`
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+function openImport() {
+  importText.value = ''
+  importProxyId.value = ''
+  importError.value = ''
+  importOpen.value = true
+}
+
+async function submitImport() {
+  if (!importText.value.trim()) {
+    importError.value = '请粘贴至少一行凭据（格式：邮箱----密码----2FA）。'
+    return
+  }
+  importError.value = ''
+  pending.value = 'import'
+  try {
+    const res = await api.importPool({
+      text: importText.value,
+      outboundProxyId: importProxyId.value || undefined,
+    })
+    importOpen.value = false
+    await loadBootstrap(true)
+    notice.value = `导入完成：新增 ${res.added} 个、更新 ${res.updated} 个${res.errors.length ? `（跳过 ${res.errors.length} 行无效格式）` : ''}。`
+  } catch (e) {
+    importError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function runWorkerOnboard(ids: string[]) {
+  if (!ids.length) return
+  error.value = ''
+  notice.value = ''
+  pending.value = ids.length === 1 ? `onboard:${ids[0]}` : 'onboard:batch'
+  try {
+    const res = await api.onboard(ids)
+    await loadBootstrap(true)
+    if (res.failed === 0) {
+      notice.value = `Worker 执行成功：完成 ${res.succeeded} 个账号的上号/重登。`
+    } else {
+      const firstErr = res.results.find(r => !r.ok)?.error || '请查看日志详情'
+      error.value = `成功 ${res.succeeded} 个，失败 ${res.failed} 个：${firstErr}`
+    }
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+function openManualModal(item: CredentialItem) {
+  manualItem.value = item
+  manualProxyId.value = item.outboundProxyId || ''
+  manualFlow.value = null
+  manualCallback.value = ''
+  manualError.value = ''
+  manualOpen.value = true
+}
+
+async function startManualFlow() {
+  if (!manualItem.value) return
+  manualError.value = ''
+  pending.value = 'manual-start'
+  try {
+    manualFlow.value = await api.manualStart({
+      id: manualItem.value.id,
+      outboundProxyId: manualProxyId.value || undefined,
+    })
+    tickOffsetSecs.value = 0
+  } catch (e) {
+    manualError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function refreshManualTotp() {
+  if (!manualItem.value || !manualFlow.value) return
+  try {
+    const sec = await api.revealSecret(manualItem.value.id)
+    manualFlow.value = {
+      ...manualFlow.value,
+      totpCode: sec.totpCode,
+      totpRemaining: sec.totpRemaining,
+    }
+    tickOffsetSecs.value = 0
+  } catch { /* ignore */ }
+}
+
+function openManualTab() {
+  if (!manualFlow.value?.authorizationUrl) return
+  window.open(manualFlow.value.authorizationUrl, '_blank', 'noopener,noreferrer')
+}
+
+async function submitManualCallback() {
+  if (!manualItem.value || !manualFlow.value) return
+  if (!manualCallback.value.trim()) {
+    manualError.value = '请粘贴浏览器跳转后的完整回调 URL。'
+    return
+  }
+  manualError.value = ''
+  pending.value = 'manual-complete'
+  try {
+    const res = await api.manualComplete({
+      id: manualItem.value.id,
+      flowId: manualFlow.value.flowId,
+      callbackUrl: manualCallback.value.trim(),
+      isRelogin: manualFlow.value.isRelogin,
+    })
+    manualOpen.value = false
+    await loadBootstrap(true)
+    notice.value = `${manualItem.value.email}：${res.message}`
+  } catch (e) {
+    manualError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function openEditModal(item: CredentialItem) {
+  editError.value = ''
+  editDraft.value = {
+    id: item.id,
+    email: item.email,
+    password: '',
+    totpSecret: '',
+    outboundProxyId: item.outboundProxyId || '',
+    workerProxyUrl: item.workerProxyUrl || '',
+    notes: item.notes || '',
+    status: item.status,
+  }
+  editOpen.value = true
+}
+
+async function submitEdit() {
+  editError.value = ''
+  pending.value = 'edit'
+  try {
+    await api.updateEntry({ ...editDraft.value })
+    editOpen.value = false
+    await loadBootstrap(true)
+    notice.value = `已更新 ${editDraft.value.email} 凭据配置。`
+  } catch (e) {
+    editError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function deleteSelected(ids: string[]) {
+  if (!ids.length) return
+  error.value = ''
+  notice.value = ''
+  pending.value = 'delete'
+  try {
+    const res = await api.deleteEntries(ids)
+    await loadBootstrap(true)
+    notice.value = `已从候补池移除 ${res.deleted} 条凭据（不影响 CPR 中已存在的账号）。`
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+function openSettings() {
+  const cur = data.value?.settings
+  settingsDraft.value = {
+    workerUrl: cur?.workerUrl || '',
+    workerToken: cur?.workerToken || '',
+    workerProxyUrl: cur?.workerProxyUrl || '',
+    targetGroupIds: [...(cur?.targetGroupIds ?? [])],
+    defaultProxyIds: [...(cur?.defaultProxyIds ?? [])],
+    defaultWeight: cur?.defaultWeight ?? 100,
+    defaultConcurrency: cur?.defaultConcurrency ?? null,
+    autoRelogin401: cur?.autoRelogin401 ?? true,
+    reloginCooldownMinutes: cur?.reloginCooldownMinutes ?? 30,
+    maxConsecutiveFailures: cur?.maxConsecutiveFailures ?? 3,
+    watermarkEnabled: cur?.watermarkEnabled ?? false,
+    minOnlineTeams: cur?.minOnlineTeams ?? 0,
+    maxReplenishPerHour: cur?.maxReplenishPerHour ?? 5,
+    autoBindSiwc: cur?.autoBindSiwc ?? false,
+  }
+  settingsWeightInput.value = String(settingsDraft.value.defaultWeight)
+  settingsConcInput.value = settingsDraft.value.defaultConcurrency != null ? String(settingsDraft.value.defaultConcurrency) : ''
+  settingsCooldownInput.value = String(settingsDraft.value.reloginCooldownMinutes)
+  settingsMaxFailInput.value = String(settingsDraft.value.maxConsecutiveFailures)
+  settingsMinOnlineInput.value = String(settingsDraft.value.minOnlineTeams)
+  settingsMaxHourInput.value = String(settingsDraft.value.maxReplenishPerHour)
+  settingsError.value = ''
+  workerTestMsg.value = ''
+  settingsOpen.value = true
+}
+
+function toggleGroupSelection(id: string) {
+  const list = settingsDraft.value.targetGroupIds
+  settingsDraft.value.targetGroupIds = list.includes(id)
+    ? list.filter(x => x !== id)
+    : [...list, id]
+}
+
+function toggleProxySelection(id: string) {
+  const list = settingsDraft.value.defaultProxyIds
+  settingsDraft.value.defaultProxyIds = list.includes(id)
+    ? list.filter(x => x !== id)
+    : [...list, id]
+}
+
+async function runWorkerHealthCheck() {
+  workerTestMsg.value = ''
+  settingsError.value = ''
+  pending.value = 'test-worker'
+  try {
+    const res = await api.testWorker(settingsDraft.value.workerUrl, settingsDraft.value.workerToken)
+    workerTestMsg.value = `Worker 连通正常（HTTP ${res.status} · ${res.url}）`
+  } catch (e) {
+    settingsError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function submitSettings() {
+  settingsError.value = ''
+  const weight = Number(settingsWeightInput.value.trim())
+  if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+    settingsError.value = '默认权重须为 1–100 的整数。'
+    return
+  }
+  const concRaw = settingsConcInput.value.trim()
+  const conc = concRaw ? Number(concRaw) : null
+  if (conc !== null && (!Number.isInteger(conc) || conc < 1)) {
+    settingsError.value = '默认并发上限须为正整数或留空。'
+    return
+  }
+  pending.value = 'save-settings'
+  try {
+    await api.saveSettings({
+      ...settingsDraft.value,
+      defaultWeight: weight,
+      defaultConcurrency: conc,
+      reloginCooldownMinutes: Math.max(1, Number(settingsCooldownInput.value) || 30),
+      maxConsecutiveFailures: Math.max(1, Number(settingsMaxFailInput.value) || 3),
+      minOnlineTeams: Math.max(0, Number(settingsMinOnlineInput.value) || 0),
+      maxReplenishPerHour: Math.max(1, Number(settingsMaxHourInput.value) || 5),
+    })
+    settingsOpen.value = false
+    await loadBootstrap(true)
+    notice.value = '已保存 Team 上号与 401 自动重登设置。'
+  } catch (e) {
+    settingsError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function clearLogsNow() {
+  pending.value = 'clear-logs'
+  try {
+    await api.clearLogs()
+    await loadBootstrap(true)
+  } finally {
+    pending.value = ''
+  }
+}
+
+let secTimer: number | undefined
+onMounted(() => {
+  void loadBootstrap()
+  secTimer = window.setInterval(() => {
+    tickOffsetSecs.value += 1
+    // Auto-refresh TOTP codes cleanly when the 30s window rolls over.
+    const anyExpired = (data.value?.items ?? []).some(
+      i => i.totpRemaining != null && i.totpRemaining - tickOffsetSecs.value <= 0,
+    )
+    if (anyExpired && !pending.value) {
+      void loadBootstrap(true)
+    }
+  }, 1000)
+})
+onUnmounted(() => {
+  if (secTimer !== undefined) window.clearInterval(secTimer)
+})
+</script>
+
+<template>
+  <main class="page">
+    <header class="topbar">
+      <div>
+        <div class="title-block">
+          <h1>CPR Team 上号</h1>
+          <span v-if="data" class="ver-tag">v{{ data.version }}</span>
+        </div>
+        <p class="subtitle">
+          轻量级 Team 候补池与一键上号：免加密口令、支持 401 自动原地重登（保留分组与代理）、实时 6 位 2FA 手工兜底，SIWC 默认不启用。
+        </p>
+      </div>
+      <div class="topbar-actions">
+        <ZButton :loading="pending === 'tick'" :disabled="!!pending" @click="runTickNow">
+          <template #icon><Zap :size="15" /></template>
+          立即巡检 401
+        </ZButton>
+        <ZButton type="primary" :disabled="!!pending" @click="openImport">
+          <template #icon><Plus :size="15" /></template>
+          批量导入
+        </ZButton>
+        <ZButton :disabled="!!pending" @click="openSettings">
+          <template #icon><SettingsIcon :size="15" /></template>
+          配置与 Worker
+        </ZButton>
+        <ZButton :loading="loading" :disabled="!!pending" @click="loadBootstrap()">
+          <template #icon><RefreshCw :size="15" /></template>
+          刷新
+        </ZButton>
+      </div>
+    </header>
+
+    <div v-if="notice" class="notice tone-success" role="status">
+      <CheckCircle2 :size="16" />
+      <span>{{ notice }}</span>
+      <button type="button" class="notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
+    </div>
+
+    <div v-if="error" class="notice tone-danger" role="alert">
+      <CircleAlert :size="16" />
+      <span>{{ error }}</span>
+      <button type="button" class="notice-close" aria-label="关闭错误" @click="error = ''">×</button>
+    </div>
+
+    <div v-if="data && data.summary.cpr401Unmanaged > 0" class="notice tone-info" role="status">
+      <CircleAlert :size="16" />
+      <span>
+        检测到 CPR 中另有 <b>{{ data.summary.cpr401Unmanaged }}</b> 个 401/凭据失效账号尚未导入本池；点「批量导入」填入其 <code>邮箱----密码----2FA</code> 后即可自动关联并触发原地重登。
+      </span>
+    </div>
+
+    <section v-if="data" class="kpi-grid">
+      <button type="button" class="kpi-card" :class="{ active: statusFilter === 'all' }" @click="tab = 'pool'; statusFilter = 'all'">
+        <span class="kpi-label">凭据总数</span>
+        <strong class="kpi-val">{{ data.summary.total }}</strong>
+        <span class="kpi-sub">CPR 私有状态托管</span>
+      </button>
+      <button type="button" class="kpi-card" :class="{ active: statusFilter === 'online' }" @click="tab = 'pool'; statusFilter = 'online'">
+        <span class="kpi-label">已在线绑定</span>
+        <strong class="kpi-val tone-green">{{ data.summary.online }}</strong>
+        <span class="kpi-sub">401 自动守护中</span>
+      </button>
+      <button type="button" class="kpi-card" :class="{ active: statusFilter === 'standby' }" @click="tab = 'pool'; statusFilter = 'standby'">
+        <span class="kpi-label">候补待上号</span>
+        <strong class="kpi-val tone-teal">{{ data.summary.standby }}</strong>
+        <span class="kpi-sub">可一键上号或自动补位</span>
+      </button>
+      <button type="button" class="kpi-card" :class="{ active: statusFilter === 'relogin_needed' }" @click="tab = 'pool'; statusFilter = 'relogin_needed'">
+        <span class="kpi-label">401 需重登</span>
+        <strong class="kpi-val tone-red">{{ data.summary.reloginNeeded }}</strong>
+        <span class="kpi-sub">{{ data.settings.autoRelogin401 ? '后台自动重登已开启' : '自动重登已关闭' }}</span>
+      </button>
+      <button type="button" class="kpi-card" :class="{ active: statusFilter === 'needs_human' }" @click="tab = 'pool'; statusFilter = 'needs_human'">
+        <span class="kpi-label">需人工介入</span>
+        <strong class="kpi-val tone-warn">{{ data.summary.needsHuman }}</strong>
+        <span class="kpi-sub">人机校验或超失败上限</span>
+      </button>
+    </section>
+
+    <section class="card-panel">
+      <div class="toolbar">
+        <div class="toolbar-row">
+          <div class="filter-pills" role="tablist">
+            <button type="button" class="filter-pill" :class="{ active: tab === 'pool' }" @click="tab = 'pool'">Team 凭据池</button>
+            <button type="button" class="filter-pill" :class="{ active: tab === 'logs' }" @click="tab = 'logs'">
+              <ScrollText :size="13" /> 上号与重登日志（{{ data?.logs.length ?? 0 }}）
+            </button>
+          </div>
+          <template v-if="tab === 'pool'">
+            <div class="search-box">
+              <ZInput v-model="keyword" placeholder="搜索邮箱、备注、分组或代理…" clearable />
+            </div>
+            <div class="toolbar-right">
+              <ZButton
+                v-if="selectedIds.length"
+                type="primary"
+                size="small"
+                :loading="pending === 'onboard:batch'"
+                :disabled="!!pending"
+                @click="runWorkerOnboard(selectedIds)"
+              >
+                <template #icon><Play :size="13" /></template>
+                批量上号 / 重登（{{ selectedIds.length }}）
+              </ZButton>
+              <ZButton
+                v-if="selectedIds.length"
+                type="danger"
+                size="small"
+                :disabled="!!pending"
+                @click="deleteSelected(selectedIds)"
+              >
+                <template #icon><Trash2 :size="13" /></template>
+                移出池（{{ selectedIds.length }}）
+              </ZButton>
+              <span v-if="data" class="ver-tag">匹配 {{ filteredItems.length }} / {{ data.items.length }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="toolbar-right">
+              <ZButton size="small" :disabled="!!pending || !(data?.logs.length)" @click="clearLogsNow">清空日志</ZButton>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Pool Table -->
+      <div v-if="tab === 'pool'" class="table-wrap">
+        <table v-if="filteredItems.length" class="pool-table">
+          <thead>
+            <tr>
+              <th style="width: 36px">
+                <ZCheckbox :model-value="allFilteredSelected" @update:model-value="toggleSelectAll(Boolean($event))" />
+              </th>
+              <th>Team 账号 / 备注</th>
+              <th>状态与 CPR 绑定</th>
+              <th>实时 2FA 验证码</th>
+              <th>出口代理</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in filteredItems" :key="item.id">
+              <td>
+                <ZCheckbox
+                  :model-value="selectedIds.includes(item.id)"
+                  @update:model-value="toggleSelectOne(item.id, Boolean($event))"
+                />
+              </td>
+              <td class="col-email">
+                <div class="acct-main">{{ item.email }}</div>
+                <div class="acct-sub">
+                  <span v-if="item.notes">{{ item.notes }}</span>
+                  <span v-if="item.reloginCount > 0" class="tag-chip">已自动重登 {{ item.reloginCount }} 次</span>
+                  <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
+                </div>
+              </td>
+              <td>
+                <div class="pill-row">
+                  <span class="tag-chip" :class="statusMeta(item).tone">{{ statusMeta(item).text }}</span>
+                  <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="g" class="tag-chip">{{ g }}</span>
+                  <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
+                </div>
+                <div v-if="item.lastError" class="err-hint">{{ item.lastError }}</div>
+                <div v-else-if="item.lastSuccessAtMs" class="meta-sub">最近成功：{{ formatTime(item.lastSuccessAtMs) }}</div>
+              </td>
+              <td>
+                <div v-if="item.totpCode" class="totp-box">
+                  <code class="totp-code">{{ item.totpCode }}</code>
+                  <span class="totp-rem">{{ totpCountdown(item.totpRemaining) }}s</span>
+                  <button
+                    type="button"
+                    class="mini-copy"
+                    :title="`复制 ${item.email} 当前 6 位 2FA 验证码`"
+                    @click="copyField(`totp:${item.id}`, item.totpCode)"
+                  >
+                    <Copy :size="12" />
+                    {{ copiedKey === `totp:${item.id}` ? '已复制' : '' }}
+                  </button>
+                </div>
+                <span v-else class="meta-sub">{{ item.hasTotp ? '密钥格式无效' : '未配置 2FA' }}</span>
+              </td>
+              <td>
+                <span class="tag-chip">{{ proxyNameOf(item) }}</span>
+              </td>
+              <td>
+                <div class="row-actions">
+                  <ZButton
+                    size="small"
+                    type="primary"
+                    :loading="pending === `onboard:${item.id}`"
+                    :disabled="!!pending || !item.hasPassword"
+                    :title="item.status === 'relogin_needed' ? '调用 Worker 原地重登该 401 账号' : '调用 Worker 一键上号'"
+                    @click="runWorkerOnboard([item.id])"
+                  >
+                    <template #icon><Play :size="13" /></template>
+                    {{ item.cprAccountId ? '重登' : '一键上号' }}
+                  </ZButton>
+                  <ZButton size="small" :disabled="!!pending" @click="openManualModal(item)">
+                    <template #icon><KeyRound :size="13" /></template>
+                    手工授权
+                  </ZButton>
+                  <ZButton size="small" :disabled="!!pending" title="编辑凭据" @click="openEditModal(item)">
+                    <template #icon><Pencil :size="13" /></template>
+                  </ZButton>
+                  <ZButton size="small" type="danger" :disabled="!!pending" title="从池中移除（不删 CPR 账号）" @click="deleteSelected([item.id])">
+                    <template #icon><Trash2 :size="13" /></template>
+                  </ZButton>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="empty-box">
+          {{ loading ? '正在读取 Team 凭据池…' : '暂无凭据，点击右上角「批量导入」粘贴 邮箱----密码----2FA 即可开始。' }}
+        </div>
+      </div>
+
+      <!-- Logs Table -->
+      <div v-else class="table-wrap">
+        <table v-if="data?.logs.length" class="pool-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>类型</th>
+              <th>账号</th>
+              <th>结果</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="ev in data.logs" :key="ev.id">
+              <td class="mono" style="white-space: nowrap">{{ formatTime(ev.atMs) }}</td>
+              <td><span class="tag-chip">{{ ev.kind }}</span></td>
+              <td class="acct-main">{{ ev.email }}</td>
+              <td>
+                <span class="tag-chip" :class="ev.ok ? 'tone-green' : 'tone-danger'">{{ ev.ok ? '成功' : '失败' }}</span>
+              </td>
+              <td class="meta-sub">{{ ev.message }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="empty-box">暂无上号或 401 重登日志。</div>
+      </div>
+    </section>
+
+    <!-- Batch Import Modal -->
+    <ViewportDialog v-model="importOpen" title="批量导入 Team 账号凭据" width="38rem">
+      <div class="dlg-body">
+        <p class="dlg-help">
+          每行一条，支持 <code>----</code>、<code>|</code>、Tab 或逗号分隔：
+          <code>邮箱----密码----2FA密钥[----备注[----Worker登录代理URL]]</code>。
+          2FA 支持原始 Base32 或 <code>otpauth://</code> 链接；同邮箱自动合并更新，不重复建条。
+        </p>
+        <div class="dlg-field">
+          <label class="dlg-label">批量凭据文本</label>
+          <textarea
+            v-model="importText"
+            class="cb-textarea"
+            rows="7"
+            placeholder="team1@example.com----MyPass123----JBSWY3DPEHPK3PXP----美区批次1&#10;team2@example.com----MyPass456----GEZDGNBVGY3TQOJQ"
+          />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">默认绑定 CPR 出口代理（可选）</label>
+          <ZSelect v-model="importProxyId" :options="proxyOptions" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="dlg-footer-stack">
+          <div v-if="importError" class="notice tone-danger"><CircleAlert :size="15" /><span>{{ importError }}</span></div>
+          <div class="dlg-footer-btns">
+            <ZButton :disabled="!!pending" @click="importOpen = false">取消</ZButton>
+            <ZButton type="primary" :loading="pending === 'import'" :disabled="!!pending" @click="submitImport">导入凭据池</ZButton>
+          </div>
+        </div>
+      </template>
+    </ViewportDialog>
+
+    <!-- Manual Fallback Auth Modal -->
+    <ViewportDialog v-model="manualOpen" :title="manualItem ? `手工授权 / 重登 · ${manualItem.email}` : '手工授权'" width="40rem">
+      <div v-if="manualItem" class="dlg-body">
+        <p class="dlg-help">
+          当未部署 Worker 或遇到人机校验时，用本弹窗直接手工完成 OAuth 授权（已有 CPR 账号会自动原地刷新，不丢失原分组与代理）。
+        </p>
+        <div class="step-box">
+          <div class="step-title"><span>第 1 步：选择代理并生成 CPR 授权链接</span></div>
+          <div class="dlg-field">
+            <ZSelect v-model="manualProxyId" :options="proxyOptions" />
+          </div>
+          <div>
+            <ZButton type="primary" size="small" :loading="pending === 'manual-start'" :disabled="!!pending" @click="startManualFlow">
+              {{ manualFlow ? '重新生成授权链接' : '生成授权链接' }}
+            </ZButton>
+          </div>
+          <template v-if="manualFlow">
+            <div class="url-box" title="点击一键全选" @click="selectElementText">{{ manualFlow.authorizationUrl }}</div>
+            <div class="pill-row">
+              <ZButton size="small" @click="copyField('manual-url', manualFlow.authorizationUrl)">
+                <template #icon><Copy :size="13" /></template>{{ copiedKey === 'manual-url' ? '已复制链接' : '复制授权链接' }}
+              </ZButton>
+              <ZButton size="small" @click="openManualTab">
+                <template #icon><ExternalLink :size="13" /></template>新窗口打开
+              </ZButton>
+              <span class="tag-chip" :class="manualFlow.isRelogin ? 'tone-warning' : 'tone-info'">
+                {{ manualFlow.isRelogin ? '401 原地重授权' : '新建 OpenAI OAuth 账号' }}
+              </span>
+            </div>
+            <div class="cred-quick-bar">
+              <ZButton size="small" @click="copyField('manual-email', manualFlow.email)">
+                <template #icon><Copy :size="12" /></template>{{ copiedKey === 'manual-email' ? '已复制邮箱' : '复制邮箱' }}
+              </ZButton>
+              <ZButton v-if="manualFlow.password" size="small" @click="copyField('manual-pw', manualFlow.password)">
+                <template #icon><Copy :size="12" /></template>{{ copiedKey === 'manual-pw' ? '已复制密码' : '复制密码' }}
+              </ZButton>
+              <ZButton v-if="manualFlow.totpCode" size="small" type="primary" @click="copyField('manual-totp', manualFlow.totpCode)">
+                <template #icon><ShieldCheck :size="12" /></template>
+                {{ copiedKey === 'manual-totp' ? '已复制 2FA' : `复制 2FA：${manualFlow.totpCode} (${totpCountdown(manualFlow.totpRemaining)}s)` }}
+              </ZButton>
+              <ZButton v-if="manualFlow.totpCode" size="small" @click="refreshManualTotp">刷新 2FA</ZButton>
+            </div>
+          </template>
+        </div>
+
+        <div v-if="manualFlow" class="step-box">
+          <div class="step-title"><span>第 2 步：粘贴浏览器回跳的完整回调 URL</span></div>
+          <textarea
+            v-model="manualCallback"
+            class="cb-textarea"
+            rows="3"
+            placeholder="http://localhost:1455/auth/callback?code=...&state=..."
+          />
+        </div>
+      </div>
+      <template #footer>
+        <div class="dlg-footer-stack">
+          <div v-if="manualError" class="notice tone-danger"><CircleAlert :size="15" /><span>{{ manualError }}</span></div>
+          <div class="dlg-footer-btns">
+            <ZButton :disabled="!!pending" @click="manualOpen = false">取消</ZButton>
+            <ZButton
+              type="primary"
+              :loading="pending === 'manual-complete'"
+              :disabled="!manualFlow || !manualCallback.trim() || !!pending"
+              @click="submitManualCallback"
+            >
+              完成授权并写回 CPR
+            </ZButton>
+          </div>
+        </div>
+      </template>
+    </ViewportDialog>
+
+    <!-- Edit Entry Modal -->
+    <ViewportDialog v-model="editOpen" title="编辑凭据条目" width="34rem">
+      <div class="dlg-body">
+        <div class="dlg-field">
+          <label class="dlg-label">邮箱</label>
+          <ZInput v-model="editDraft.email" />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">新密码（留空不修改）</label>
+          <ZInput v-model="editDraft.password" type="password" placeholder="留空保持原密码" />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">新 2FA 密钥（留空不修改）</label>
+          <ZInput v-model="editDraft.totpSecret" placeholder="Base32 或 otpauth:// 链接，留空不变" />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">指定 CPR 出口代理</label>
+          <ZSelect v-model="editDraft.outboundProxyId" :options="proxyOptions" />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">单号 Worker 登录代理 URL（可选，覆盖默认）</label>
+          <ZInput v-model="editDraft.workerProxyUrl" placeholder="如 http://user:pass@host:port 或 socks5://..." />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">备注</label>
+          <ZInput v-model="editDraft.notes" placeholder="如：美区 Team 批次 A" />
+        </div>
+        <div class="dlg-field">
+          <label class="dlg-label">重置状态</label>
+          <ZSelect
+            v-model="editDraft.status"
+            :options="[
+              { value: 'standby', label: '候补待上号（清零失败计数）' },
+              { value: 'relogin_needed', label: '标记为 401 待重登' },
+              { value: 'disabled', label: '停用（不参与自动巡检）' },
+            ]"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <div class="dlg-footer-stack">
+          <div v-if="editError" class="notice tone-danger"><CircleAlert :size="15" /><span>{{ editError }}</span></div>
+          <div class="dlg-footer-btns">
+            <ZButton :disabled="!!pending" @click="editOpen = false">取消</ZButton>
+            <ZButton type="primary" :loading="pending === 'edit'" :disabled="!!pending" @click="submitEdit">保存修改</ZButton>
+          </div>
+        </div>
+      </template>
+    </ViewportDialog>
+
+    <!-- Settings & Worker Modal -->
+    <ViewportDialog v-model="settingsOpen" title="Team 上号与 401 自动重登配置" width="40rem">
+      <div class="dlg-body">
+        <div class="step-box">
+          <div class="step-title">
+            <span>2FA 登录 Worker（纯 HTTP 无浏览器 / Session Studio）</span>
+            <ZButton size="small" :loading="pending === 'test-worker'" :disabled="!!pending || !settingsDraft.workerUrl.trim()" @click="runWorkerHealthCheck">
+              测试连通
+            </ZButton>
+          </div>
+          <div class="dlg-field">
+            <label class="dlg-label">Worker 登录接口 URL</label>
+            <ZInput v-model="settingsDraft.workerUrl" placeholder="如 http://127.0.0.1:18790/login" />
+          </div>
+          <div class="dlg-grid2">
+            <div class="dlg-field">
+              <label class="dlg-label">Worker Bearer Token（可选）</label>
+              <ZInput v-model="settingsDraft.workerToken" placeholder="与 Worker 启动密钥一致" />
+            </div>
+            <div class="dlg-field">
+              <label class="dlg-label">默认登录代理 URL（可选）</label>
+              <ZInput v-model="settingsDraft.workerProxyUrl" placeholder="http://user:pass@host:port" />
+            </div>
+          </div>
+          <div v-if="workerTestMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ workerTestMsg }}</span></div>
+        </div>
+
+        <div class="step-box">
+          <div class="step-title"><span>新号上号默认配置</span></div>
+          <div class="dlg-field">
+            <label class="dlg-label">目标分组（点击多选）</label>
+            <div class="chip-grid">
+              <button
+                v-for="g in data?.groups ?? []"
+                :key="g.id"
+                type="button"
+                class="pick-chip"
+                :class="{ active: settingsDraft.targetGroupIds.includes(g.id) }"
+                @click="toggleGroupSelection(g.id)"
+              >
+                {{ g.name }}
+              </button>
+            </div>
+          </div>
+          <div class="dlg-field">
+            <label class="dlg-label">默认轮询 CPR 出口代理（优先选最少号代理）</label>
+            <div class="chip-grid">
+              <button
+                v-for="p in (data?.proxies ?? []).filter(x => x.enabled)"
+                :key="p.id"
+                type="button"
+                class="pick-chip"
+                :class="{ active: settingsDraft.defaultProxyIds.includes(p.id) }"
+                @click="toggleProxySelection(p.id)"
+              >
+                {{ p.name }} ({{ p.accountCount }})
+              </button>
+            </div>
+          </div>
+          <div class="dlg-grid2">
+            <div class="dlg-field">
+              <label class="dlg-label">默认调度权重（1–100，Team 推荐 100）</label>
+              <ZInput v-model="settingsWeightInput" type="number" min="1" max="100" />
+            </div>
+            <div class="dlg-field">
+              <label class="dlg-label">默认并发上限（留空不限）</label>
+              <ZInput v-model="settingsConcInput" type="number" min="1" placeholder="留空表示不限" />
+            </div>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-row-text">
+            <b>Team 401 自动原地重新登录</b>
+            <span>后台巡检发现池内账号在 CPR 报 401 / credential_expired 时自动调用 Worker 原地刷新凭据并恢复启用。</span>
+          </div>
+          <ZSwitch v-model="settingsDraft.autoRelogin401" />
+        </div>
+        <div class="dlg-grid2">
+          <div class="dlg-field">
+            <label class="dlg-label">单号重登冷却（分钟）</label>
+            <ZInput v-model="settingsCooldownInput" type="number" min="1" max="1440" />
+          </div>
+          <div class="dlg-field">
+            <label class="dlg-label">连续失败暂停上限</label>
+            <ZInput v-model="settingsMaxFailInput" type="number" min="1" max="20" />
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-row-text">
+            <b>水位自动补位（默认关闭）</b>
+            <span>目标分组内健康在线 Team 数低于下限时，自动从候补池抽号上号顶班。</span>
+          </div>
+          <ZSwitch v-model="settingsDraft.watermarkEnabled" />
+        </div>
+        <div v-if="settingsDraft.watermarkEnabled" class="dlg-grid2">
+          <div class="dlg-field">
+            <label class="dlg-label">最少在线 Team 数</label>
+            <ZInput v-model="settingsMinOnlineInput" type="number" min="0" />
+          </div>
+          <div class="dlg-field">
+            <label class="dlg-label">每小时补位上限</label>
+            <ZInput v-model="settingsMaxHourInput" type="number" min="1" max="60" />
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-row-text">
+            <b>上号后自动联动 SIWC（默认关闭）</b>
+            <span>按轻量级 Team 方案默认仅上原生 Codex OA，需要 SIWC 时请在哨兵或 cpr-siwc 中按需开启。</span>
+          </div>
+          <ZSwitch v-model="settingsDraft.autoBindSiwc" />
+        </div>
+      </div>
+      <template #footer>
+        <div class="dlg-footer-stack">
+          <div v-if="settingsError" class="notice tone-danger"><CircleAlert :size="15" /><span>{{ settingsError }}</span></div>
+          <div class="dlg-footer-btns">
+            <ZButton :disabled="!!pending" @click="settingsOpen = false">取消</ZButton>
+            <ZButton type="primary" :loading="pending === 'save-settings'" :disabled="!!pending" @click="submitSettings">保存配置</ZButton>
+          </div>
+        </div>
+      </template>
+    </ViewportDialog>
+  </main>
+</template>
