@@ -98,6 +98,7 @@ const PLAN_CONCURRENCY_TIERS = [
 
 // Settings modal
 const settingsOpen = ref(false)
+const settingsTab = ref<'onboard' | 'auto' | 'engine'>('onboard')
 const settingsDraft = ref<PoolSettings>({
   workerUrl: '',
   workerToken: '',
@@ -116,7 +117,12 @@ const settingsDraft = ref<PoolSettings>({
   reloginCooldownMinutes: 30,
   maxConsecutiveFailures: 3,
   watermarkEnabled: false,
+  watermarkMode: 'count',
   minOnlineTeams: 0,
+  concurrencyThresholdType: 'slots',
+  concurrencyThreshold: 15,
+  concurrencyAddCount: 1,
+  concurrencyCooldownMinutes: 5,
   maxReplenishPerHour: 5,
   autoBindSiwc: false,
 })
@@ -133,11 +139,40 @@ const settingsPlanConcInputs = ref<Record<string, string>>({
 const settingsCooldownInput = ref('30')
 const settingsMaxFailInput = ref('3')
 const settingsMinOnlineInput = ref('0')
+const settingsConcThresholdInput = ref('15')
+const settingsConcAddInput = ref('1')
+const settingsConcCooldownInput = ref('5')
 const settingsMaxHourInput = ref('5')
 const settingsError = ref('')
 const workerTestMsg = ref('')
 const profileApplyMsg = ref('')
 const preflightItems = ref<ProxyPreflightItem[]>([])
+
+const concurrencyThresholdTypeOptions = [
+  { value: 'slots', label: '在跑并发数 > 阈值（推荐）' },
+  { value: 'percent', label: '并发占用率 ≥ 阈值 %' },
+]
+
+const replenishRulePreview = computed(() => {
+  if (!settingsDraft.value.watermarkEnabled) return ''
+  const mode = settingsDraft.value.watermarkMode
+  const minN = Math.max(0, Number(settingsMinOnlineInput.value) || 0)
+  const th = Math.max(0, Number(settingsConcThresholdInput.value) || 0)
+  const addN = Math.min(5, Math.max(1, Number(settingsConcAddInput.value) || 1))
+  const cd = Math.max(0, Number(settingsConcCooldownInput.value) || 0)
+  const maxH = Math.max(1, Number(settingsMaxHourInput.value) || 5)
+  const parts: string[] = []
+  if (mode === 'count' || mode === 'both') {
+    parts.push(`目标组健康 Team < ${minN} 号时自动补齐至 ${minN} 号`)
+  }
+  if (mode === 'concurrency' || mode === 'both') {
+    const cond = settingsDraft.value.concurrencyThresholdType === 'percent'
+      ? `并发占用率 ≥ ${Math.min(100, Math.max(1, th))}%`
+      : `当前在跑并发 > ${th}`
+    parts.push(`${cond} 时自动加 ${addN} 个号（冷却 ${cd} 分钟）`)
+  }
+  return `${parts.join('；或 ')}；每小时最多加 ${maxH} 个号。`
+})
 
 const nameTemplatePreview = computed(() => {
   const tpl = (settingsDraft.value.nameTemplate || '').trim() || '{状态码}-{档位码}-{套餐}-{邮箱}'
@@ -573,7 +608,12 @@ function openSettings() {
     reloginCooldownMinutes: cur?.reloginCooldownMinutes ?? 30,
     maxConsecutiveFailures: cur?.maxConsecutiveFailures ?? 3,
     watermarkEnabled: cur?.watermarkEnabled ?? false,
+    watermarkMode: cur?.watermarkMode ?? 'count',
     minOnlineTeams: cur?.minOnlineTeams ?? 0,
+    concurrencyThresholdType: cur?.concurrencyThresholdType ?? 'slots',
+    concurrencyThreshold: cur?.concurrencyThreshold ?? 15,
+    concurrencyAddCount: cur?.concurrencyAddCount ?? 1,
+    concurrencyCooldownMinutes: cur?.concurrencyCooldownMinutes ?? 5,
     maxReplenishPerHour: cur?.maxReplenishPerHour ?? 5,
     autoBindSiwc: cur?.autoBindSiwc ?? false,
   }
@@ -588,6 +628,9 @@ function openSettings() {
   settingsCooldownInput.value = String(settingsDraft.value.reloginCooldownMinutes)
   settingsMaxFailInput.value = String(settingsDraft.value.maxConsecutiveFailures)
   settingsMinOnlineInput.value = String(settingsDraft.value.minOnlineTeams)
+  settingsConcThresholdInput.value = String(settingsDraft.value.concurrencyThreshold)
+  settingsConcAddInput.value = String(settingsDraft.value.concurrencyAddCount)
+  settingsConcCooldownInput.value = String(settingsDraft.value.concurrencyCooldownMinutes)
   settingsMaxHourInput.value = String(settingsDraft.value.maxReplenishPerHour)
   settingsError.value = ''
   workerTestMsg.value = ''
@@ -701,6 +744,12 @@ function buildValidatedSettings(): PoolSettings | null {
     settingsError.value = '开启上号后自动改名时，命名模板不能为空。'
     return null
   }
+  const rawConcTh = Number(settingsConcThresholdInput.value)
+  const concThreshold = settingsDraft.value.concurrencyThresholdType === 'percent'
+    ? Math.min(100, Math.max(1, Number.isFinite(rawConcTh) ? Math.round(rawConcTh) : 80))
+    : Math.min(10000, Math.max(0, Number.isFinite(rawConcTh) ? Math.round(rawConcTh) : 15))
+  const concAdd = Math.min(5, Math.max(1, Number(settingsConcAddInput.value) || 1))
+  const concCooldown = Math.min(1440, Math.max(0, Number.isFinite(Number(settingsConcCooldownInput.value)) ? Math.round(Number(settingsConcCooldownInput.value)) : 5))
   return {
     ...settingsDraft.value,
     defaultWeight: weight,
@@ -710,6 +759,9 @@ function buildValidatedSettings(): PoolSettings | null {
     reloginCooldownMinutes: Math.max(1, Number(settingsCooldownInput.value) || 30),
     maxConsecutiveFailures: Math.max(1, Number(settingsMaxFailInput.value) || 3),
     minOnlineTeams: Math.max(0, Number(settingsMinOnlineInput.value) || 0),
+    concurrencyThreshold: concThreshold,
+    concurrencyAddCount: concAdd,
+    concurrencyCooldownMinutes: concCooldown,
     maxReplenishPerHour: Math.max(1, Number(settingsMaxHourInput.value) || 5),
   }
 }
@@ -1347,27 +1399,287 @@ onUnmounted(() => {
       </template>
     </ViewportDialog>
 
-    <!-- Settings & Worker Modal -->
-    <ViewportDialog v-model="settingsOpen" title="Team 上号与 401 自动重登配置" width="40rem">
+    <!-- Settings & Worker Modal (Tabbed for Clean Layout) -->
+    <ViewportDialog v-model="settingsOpen" title="Team 上号与自动维护配置" width="42rem">
       <div class="dlg-body">
-        <div class="step-box">
-          <div class="step-title">
-            <span>2FA 登录引擎（默认内置免配置）</span>
-            <ZButton size="small" :loading="pending === 'test-worker'" :disabled="!!pending" @click="runWorkerHealthCheck">
-              {{ settingsDraft.workerUrl.trim() ? '测试外部 Worker' : '检查 / 准备内置引擎' }}
-            </ZButton>
+        <div class="set-tabs" role="tablist" aria-label="设置分组">
+          <button
+            type="button"
+            role="tab"
+            class="set-tab"
+            :class="{ active: settingsTab === 'onboard' }"
+            :aria-selected="settingsTab === 'onboard'"
+            @click="settingsTab = 'onboard'"
+          >
+            上号与规则
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="set-tab"
+            :class="{ active: settingsTab === 'auto' }"
+            :aria-selected="settingsTab === 'auto'"
+            @click="settingsTab = 'auto'"
+          >
+            自动维护（401 / 补位）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="set-tab"
+            :class="{ active: settingsTab === 'engine' }"
+            :aria-selected="settingsTab === 'engine'"
+            @click="settingsTab = 'engine'"
+          >
+            登录与代理池
+          </button>
+        </div>
+
+        <!-- Tab 1: Onboarding & Profile Rules -->
+        <template v-if="settingsTab === 'onboard'">
+          <div class="step-box">
+            <div class="step-title">
+              <span>默认分组、出口代理与权重</span>
+            </div>
+            <div class="dlg-field">
+              <label class="dlg-label">目标分组（点击多选）</label>
+              <div class="chip-grid">
+                <button
+                  v-for="g in data?.groups ?? []"
+                  :key="g.id"
+                  type="button"
+                  class="pick-chip"
+                  :class="{ active: settingsDraft.targetGroupIds.includes(g.id) }"
+                  @click="toggleGroupSelection(g.id)"
+                >
+                  {{ g.name }}
+                </button>
+              </div>
+            </div>
+            <div class="dlg-field">
+              <label class="dlg-label">默认轮询 CPR 出口代理（优先选最少号代理）</label>
+              <div class="chip-grid">
+                <button
+                  v-for="p in (data?.proxies ?? []).filter(x => x.enabled)"
+                  :key="p.id"
+                  type="button"
+                  class="pick-chip"
+                  :class="{ active: settingsDraft.defaultProxyIds.includes(p.id) }"
+                  @click="toggleProxySelection(p.id)"
+                >
+                  {{ p.name }} ({{ p.accountCount }})
+                </button>
+              </div>
+            </div>
+            <div class="dlg-grid2">
+              <div class="dlg-field">
+                <label class="dlg-label">默认调度权重（1–100，Team 推荐 100）</label>
+                <ZInput v-model="settingsWeightInput" type="number" min="1" max="100" />
+              </div>
+              <div class="dlg-field">
+                <label class="dlg-label">兜底默认并发上限（留空不限）</label>
+                <ZInput v-model="settingsConcInput" type="number" min="1" placeholder="留空表示不限" />
+              </div>
+            </div>
           </div>
-          <p class="dlg-help">
-            留空「外部 Worker URL」即自动使用<b>内置托管无浏览器 2FA 引擎</b>（首次自动下载校验约 75 MB 便携运行包，之后秒就绪，无需额外启动 Worker）。
-          </p>
-          <div class="dlg-field">
-            <label class="dlg-label">登录入口模式</label>
-            <ZSelect v-model="settingsDraft.loginFlowMode" :options="loginFlowOptions" />
-            <p class="dlg-help">推荐保持「直连 auth.openai.com OAuth」，可跳过 chatgpt.com 首页额外拦截；若遇人机校验，仍安全交由「手工授权」完成。</p>
+
+          <div class="step-box">
+            <div class="step-title">
+              <span>自动改名与按套餐设并发</span>
+              <ZButton size="small" :loading="pending === 'apply-profile'" :disabled="!!pending" @click="runApplyProfileToOnline">
+                套用到已在线号
+              </ZButton>
+            </div>
+            <div class="switch-row compact">
+              <div class="switch-row-text">
+                <b>上号后自动改名（对齐 CPR 哨兵命名）</b>
+                <span>按识别到的套餐自动改名；401 原地重登保留原名与哨兵状态前缀。</span>
+              </div>
+              <ZSwitch v-model="settingsDraft.autoRenameOnOnboard" />
+            </div>
+            <div v-if="settingsDraft.autoRenameOnOnboard" class="dlg-field">
+              <label class="dlg-label">命名模板</label>
+              <ZInput v-model="settingsDraft.nameTemplate" placeholder="{状态码}-{档位码}-{套餐}-{邮箱}" />
+              <p class="dlg-help">预览：<code class="mono">{{ nameTemplatePreview }}</code> · 变量：<code>{状态码}</code> <code>{档位码}</code> <code>{套餐}</code> <code>{邮箱}</code> <code>{邮箱前缀}</code></p>
+            </div>
+            <div class="switch-row compact">
+              <div class="switch-row-text">
+                <b>上号后按套餐自动设并发</b>
+                <span>按识别到的套餐写入并发上限，留空回退上方兜底默认并发。</span>
+              </div>
+              <ZSwitch v-model="settingsDraft.autoConcurrencyByPlan" />
+            </div>
+            <div v-if="settingsDraft.autoConcurrencyByPlan" class="dlg-grid3">
+              <div v-for="t in PLAN_CONCURRENCY_TIERS" :key="t.key" class="dlg-field">
+                <label class="dlg-label">{{ t.label }} 并发</label>
+                <ZInput v-model="settingsPlanConcInputs[t.key]" type="number" min="1" placeholder="跟随默认" />
+              </div>
+            </div>
+            <div v-if="profileApplyMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ profileApplyMsg }}</span></div>
           </div>
-          <div class="dlg-field">
+        </template>
+
+        <!-- Tab 2: Auto Maintenance (401 Relogin & Dual-Mode Auto-Replenish) -->
+        <template v-else-if="settingsTab === 'auto'">
+          <div v-if="data?.teamLiveStats" class="live-stats-bar">
+            <div class="ls-item">
+              <span class="ls-label">目标组健康 Team</span>
+              <b class="ls-val tabular">{{ data.teamLiveStats.onlineTeams }} 号</b>
+            </div>
+            <div class="ls-item">
+              <span class="ls-label">当前实时并发</span>
+              <b class="ls-val tabular">
+                {{ data.teamLiveStats.usedSlots }}<template v-if="data.teamLiveStats.totalSlots > 0"> / {{ data.teamLiveStats.totalSlots }}（{{ data.teamLiveStats.usagePercent }}%）</template>
+              </b>
+            </div>
+            <div class="ls-item">
+              <span class="ls-label">近 1 小时已自动加号</span>
+              <b class="ls-val tabular">{{ data.recentReplenishCount ?? 0 }} / {{ settingsDraft.maxReplenishPerHour }}</b>
+            </div>
+          </div>
+
+          <div class="step-box">
+            <div class="step-title">
+              <span>Team 401 自动原地重登</span>
+              <ZSwitch v-model="settingsDraft.autoRelogin401" />
+            </div>
+            <p class="dlg-help">后台巡检发现池内账号报 401 / credential_expired 时自动原地刷新凭据，保留原名、分组与出口代理。</p>
+            <div class="dlg-grid2">
+              <div class="dlg-field">
+                <label class="dlg-label">单号重登冷却（分钟）</label>
+                <ZInput v-model="settingsCooldownInput" type="number" min="1" max="1440" />
+              </div>
+              <div class="dlg-field">
+                <label class="dlg-label">连续失败暂停上限</label>
+                <ZInput v-model="settingsMaxFailInput" type="number" min="1" max="20" />
+              </div>
+            </div>
+          </div>
+
+          <div class="step-box">
+            <div class="step-title">
+              <span>自动补位加号（支持按数量 / 按并发阈值）</span>
+              <ZSwitch v-model="settingsDraft.watermarkEnabled" />
+            </div>
+            <p class="dlg-help">开启后，后台巡检满足触发条件时自动从候补池抽号上号顶班（默认关闭）。</p>
+
+            <template v-if="settingsDraft.watermarkEnabled">
+              <div class="dlg-field">
+                <label class="dlg-label">触发模式</label>
+                <div class="mode-pills" role="radiogroup" aria-label="自动补位模式">
+                  <button
+                    type="button"
+                    class="mode-pill"
+                    :class="{ active: settingsDraft.watermarkMode === 'count' }"
+                    @click="settingsDraft.watermarkMode = 'count'"
+                  >
+                    按在线数量
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-pill"
+                    :class="{ active: settingsDraft.watermarkMode === 'concurrency' }"
+                    @click="settingsDraft.watermarkMode = 'concurrency'"
+                  >
+                    按并发阈值自动加号
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-pill"
+                    :class="{ active: settingsDraft.watermarkMode === 'both' }"
+                    @click="settingsDraft.watermarkMode = 'both'"
+                  >
+                    双条件（任一触发）
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="settingsDraft.watermarkMode === 'count' || settingsDraft.watermarkMode === 'both'" class="sub-panel">
+                <div class="sub-panel-title">按在线数量补位</div>
+                <div class="dlg-grid2">
+                  <div class="dlg-field">
+                    <label class="dlg-label">最少在线 Team 数</label>
+                    <ZInput v-model="settingsMinOnlineInput" type="number" min="0" placeholder="例如：3" />
+                  </div>
+                  <div v-if="settingsDraft.watermarkMode === 'count'" class="dlg-field">
+                    <label class="dlg-label">每小时加号上限</label>
+                    <ZInput v-model="settingsMaxHourInput" type="number" min="1" max="60" />
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="settingsDraft.watermarkMode === 'concurrency' || settingsDraft.watermarkMode === 'both'" class="sub-panel">
+                <div class="sub-panel-title">按并发阈值自动加号</div>
+                <div class="dlg-grid2">
+                  <div class="dlg-field">
+                    <label class="dlg-label">判断方式</label>
+                    <ZSelect v-model="settingsDraft.concurrencyThresholdType" :options="concurrencyThresholdTypeOptions" />
+                  </div>
+                  <div class="dlg-field">
+                    <label class="dlg-label">
+                      {{ settingsDraft.concurrencyThresholdType === 'percent' ? '触发占用率阈值（%）' : '触发并发阈值（在跑并发 > N）' }}
+                    </label>
+                    <ZInput
+                      v-model="settingsConcThresholdInput"
+                      type="number"
+                      :min="settingsDraft.concurrencyThresholdType === 'percent' ? 1 : 0"
+                      :max="settingsDraft.concurrencyThresholdType === 'percent' ? 100 : 10000"
+                      :placeholder="settingsDraft.concurrencyThresholdType === 'percent' ? '例如：80' : '例如：15'"
+                    />
+                  </div>
+                </div>
+                <div class="dlg-grid3">
+                  <div class="dlg-field">
+                    <label class="dlg-label">单次加号数（1–5）</label>
+                    <ZInput v-model="settingsConcAddInput" type="number" min="1" max="5" />
+                  </div>
+                  <div class="dlg-field">
+                    <label class="dlg-label">加号冷却（分钟）</label>
+                    <ZInput v-model="settingsConcCooldownInput" type="number" min="0" max="1440" />
+                  </div>
+                  <div class="dlg-field">
+                    <label class="dlg-label">每小时加号上限</label>
+                    <ZInput v-model="settingsMaxHourInput" type="number" min="1" max="60" />
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="replenishRulePreview" class="rule-preview">
+                <b>当前生效规则：</b>{{ replenishRulePreview }}
+              </div>
+            </template>
+          </div>
+        </template>
+
+        <!-- Tab 3: Login Engine & Proxy Pool -->
+        <template v-else>
+          <div class="step-box">
+            <div class="step-title">
+              <span>2FA 登录引擎（默认内置免配置）</span>
+              <ZButton size="small" :loading="pending === 'test-worker'" :disabled="!!pending" @click="runWorkerHealthCheck">
+                {{ settingsDraft.workerUrl.trim() ? '测试外部 Worker' : '检查 / 准备内置引擎' }}
+              </ZButton>
+            </div>
+            <p class="dlg-help">
+              留空外部 Worker 即自动使用<b>内置托管无浏览器 2FA 引擎</b>（首次自动下载校验约 75 MB 便携包，之后秒就绪）。
+            </p>
+            <div class="dlg-field">
+              <label class="dlg-label">登录入口模式</label>
+              <ZSelect v-model="settingsDraft.loginFlowMode" :options="loginFlowOptions" />
+            </div>
+            <div class="switch-row compact">
+              <div class="switch-row-text">
+                <b>强制 IPv4 出站（CURL_CFFI_IP_FAMILY=4）</b>
+                <span>避免部分 SOCKS5 / 双栈代理访问 IPv6 报 TLS 握手异常；纯 IPv6 代理请关闭。</span>
+              </div>
+              <ZSwitch v-model="settingsDraft.forceIpv4" />
+            </div>
+            <div v-if="workerTestMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ workerTestMsg }}</span></div>
+          </div>
+
+          <div class="step-box">
             <div class="field-head-row">
-              <label class="dlg-label">登录 / 下载代理池（可选，每行一条，自动轮换）</label>
+              <span class="step-title">登录 / 下载代理池（可选，每行一条轮换）</span>
               <div class="pill-row">
                 <span v-if="settingsProxyCount > 0" class="tag-chip tone-info">已填 {{ settingsProxyCount }} 条</span>
                 <ZButton size="small" :loading="pending === 'preflight-proxies'" :disabled="!!pending" @click="runProxyPreflight">
@@ -1381,7 +1693,7 @@ onUnmounted(() => {
               rows="3"
               placeholder="可留空（已选 CPR 代理将自动通过宿主通道复用，免填密码）；&#10;若需启用 curl_cffi Chrome 指纹或多条轮换，每行填一条完整代理：&#10;http://user:pass@ip:port"
             />
-            <p class="dlg-help">留空时自动通过 CPR 官方宿主通道复用已选代理（带账密也免重填）；在此填写完整代理地址时可启用 curl_cffi Chrome TLS 指纹并支持多条轮换（仅网络/连接异常自动切换下一条；风控立即停止）。</p>
+            <p class="dlg-help">留空自动复用已选 CPR 代理（免填账密）；填写完整地址时启用 curl_cffi Chrome TLS 指纹并支持多条轮换（仅网络异常切换；风控立即停止）。</p>
             <div v-if="preflightItems.length" class="preflight-list">
               <div v-for="(pf, idx) in preflightItems" :key="`pf-${idx}`" class="preflight-row">
                 <div class="preflight-main">
@@ -1395,139 +1707,24 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-          <div class="switch-row">
-            <div class="switch-row-text">
-              <b>强制 IPv4 出站（CURL_CFFI_IP_FAMILY=4）</b>
-              <span>避免部分 SOCKS5 / 双栈代理访问 IPv6 报 TLS 握手异常（WRONG_VERSION_NUMBER）；纯 IPv6 代理请关闭。</span>
-            </div>
-            <ZSwitch v-model="settingsDraft.forceIpv4" />
-          </div>
-          <div class="dlg-grid2">
-            <div class="dlg-field">
-              <label class="dlg-label">外部 Worker URL（高级可选，留空用内置）</label>
-              <ZInput v-model="settingsDraft.workerUrl" placeholder="留空即使用内置 2FA 引擎" />
-            </div>
-            <div class="dlg-field">
-              <label class="dlg-label">外部 Worker Token（可选）</label>
-              <ZInput v-model="settingsDraft.workerToken" placeholder="仅配置外部 Worker 时需要" />
-            </div>
-          </div>
-          <div v-if="workerTestMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ workerTestMsg }}</span></div>
-        </div>
 
-        <div class="step-box">
-          <div class="step-title">
-            <span>新号上号默认配置（自动改名与并发）</span>
-            <ZButton size="small" :loading="pending === 'apply-profile'" :disabled="!!pending" @click="runApplyProfileToOnline">
-              套用到已在线号
-            </ZButton>
-          </div>
-          <div class="switch-row">
-            <div class="switch-row-text">
-              <b>上号后自动改名（对齐 CPR 哨兵命名）</b>
-              <span>新号上号后自动按识别到的套餐改名（401 原地重登保留原名，不覆盖哨兵状态前缀）。</span>
+          <details class="adv-box" :open="Boolean(settingsDraft.workerUrl.trim())">
+            <summary>高级：外部 Worker 配置（留空默认用内置引擎）</summary>
+            <div class="dlg-grid2" style="margin-top: 8px;">
+              <div class="dlg-field">
+                <label class="dlg-label">外部 Worker URL</label>
+                <ZInput v-model="settingsDraft.workerUrl" placeholder="留空即使用内置 2FA 引擎" />
+              </div>
+              <div class="dlg-field">
+                <label class="dlg-label">外部 Worker Token（可选）</label>
+                <ZInput v-model="settingsDraft.workerToken" placeholder="仅配置外部 Worker 时需要" />
+              </div>
             </div>
-            <ZSwitch v-model="settingsDraft.autoRenameOnOnboard" />
-          </div>
-          <div v-if="settingsDraft.autoRenameOnOnboard" class="dlg-field">
-            <label class="dlg-label">命名模板</label>
-            <ZInput v-model="settingsDraft.nameTemplate" placeholder="{状态码}-{档位码}-{套餐}-{邮箱}" />
-            <p class="dlg-help">预览：<code class="mono">{{ nameTemplatePreview }}</code> · 可用变量：<code>{状态码}</code> <code>{档位码}</code> <code>{套餐}</code> <code>{邮箱}</code> <code>{邮箱前缀}</code></p>
-          </div>
-          <div class="switch-row">
-            <div class="switch-row-text">
-              <b>上号后按套餐自动设并发</b>
-              <span>按识别到的套餐自动写入并发上限，留空则回退下方「兜底默认并发上限」。</span>
-            </div>
-            <ZSwitch v-model="settingsDraft.autoConcurrencyByPlan" />
-          </div>
-          <div v-if="settingsDraft.autoConcurrencyByPlan" class="dlg-grid3">
-            <div v-for="t in PLAN_CONCURRENCY_TIERS" :key="t.key" class="dlg-field">
-              <label class="dlg-label">{{ t.label }} 并发</label>
-              <ZInput v-model="settingsPlanConcInputs[t.key]" type="number" min="1" placeholder="跟随默认" />
-            </div>
-          </div>
-          <div v-if="profileApplyMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ profileApplyMsg }}</span></div>
-          <div class="dlg-field">
-            <label class="dlg-label">目标分组（点击多选）</label>
-            <div class="chip-grid">
-              <button
-                v-for="g in data?.groups ?? []"
-                :key="g.id"
-                type="button"
-                class="pick-chip"
-                :class="{ active: settingsDraft.targetGroupIds.includes(g.id) }"
-                @click="toggleGroupSelection(g.id)"
-              >
-                {{ g.name }}
-              </button>
-            </div>
-          </div>
-          <div class="dlg-field">
-            <label class="dlg-label">默认轮询 CPR 出口代理（优先选最少号代理）</label>
-            <div class="chip-grid">
-              <button
-                v-for="p in (data?.proxies ?? []).filter(x => x.enabled)"
-                :key="p.id"
-                type="button"
-                class="pick-chip"
-                :class="{ active: settingsDraft.defaultProxyIds.includes(p.id) }"
-                @click="toggleProxySelection(p.id)"
-              >
-                {{ p.name }} ({{ p.accountCount }})
-              </button>
-            </div>
-          </div>
-          <div class="dlg-grid2">
-            <div class="dlg-field">
-              <label class="dlg-label">默认调度权重（1–100，Team 推荐 100）</label>
-              <ZInput v-model="settingsWeightInput" type="number" min="1" max="100" />
-            </div>
-            <div class="dlg-field">
-              <label class="dlg-label">兜底默认并发上限（留空不限）</label>
-              <ZInput v-model="settingsConcInput" type="number" min="1" placeholder="留空表示不限" />
-            </div>
-          </div>
-        </div>
-
-        <div class="switch-row">
-          <div class="switch-row-text">
-            <b>Team 401 自动原地重新登录</b>
-            <span>后台巡检发现池内账号在 CPR 报 401 / credential_expired 时自动调用内置 2FA 引擎（或外部 Worker）原地刷新凭据、保留原名与分组并恢复启用。</span>
-          </div>
-          <ZSwitch v-model="settingsDraft.autoRelogin401" />
-        </div>
-        <div class="dlg-grid2">
-          <div class="dlg-field">
-            <label class="dlg-label">单号重登冷却（分钟）</label>
-            <ZInput v-model="settingsCooldownInput" type="number" min="1" max="1440" />
-          </div>
-          <div class="dlg-field">
-            <label class="dlg-label">连续失败暂停上限</label>
-            <ZInput v-model="settingsMaxFailInput" type="number" min="1" max="20" />
-          </div>
-        </div>
-
-        <div class="switch-row">
-          <div class="switch-row-text">
-            <b>水位自动补位（默认关闭）</b>
-            <span>目标分组内健康在线 Team 数低于下限时，自动从候补池抽号上号顶班。</span>
-          </div>
-          <ZSwitch v-model="settingsDraft.watermarkEnabled" />
-        </div>
-        <div v-if="settingsDraft.watermarkEnabled" class="dlg-grid2">
-          <div class="dlg-field">
-            <label class="dlg-label">最少在线 Team 数</label>
-            <ZInput v-model="settingsMinOnlineInput" type="number" min="0" />
-          </div>
-          <div class="dlg-field">
-            <label class="dlg-label">每小时补位上限</label>
-            <ZInput v-model="settingsMaxHourInput" type="number" min="1" max="60" />
-          </div>
-        </div>
+          </details>
+        </template>
 
         <p class="dlg-help">
-          按轻量级 Team 方案设计：本插件仅创建或原地刷新原生 Codex OAuth 账号（SIWC 默认不启用；如需双授权请在哨兵或 cpr-siwc 中按需开启）。
+          按轻量级 Team 方案设计：本插件仅创建或原地刷新原生 Codex OAuth 账号（SIWC 默认不启用）。
         </p>
       </div>
       <template #footer>

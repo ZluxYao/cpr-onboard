@@ -962,10 +962,122 @@ pub async fn execute_entry_via_worker(
     }
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPoolLiveStats {
+    pub online_teams: u32,
+    pub used_slots: u64,
+    pub total_slots: u64,
+    pub usage_percent: u32,
+}
+
+/// 统计目标分组内当前健康可调度 Team 账号的在线数与实时并发占用。
+pub fn compute_team_live_stats(
+    accounts: &[CprAccount],
+    target_group_ids: &[String],
+) -> TeamPoolLiveStats {
+    let mut online_teams = 0u32;
+    let mut used_slots = 0u64;
+    let mut total_slots = 0u64;
+    for a in accounts {
+        let healthy = a.enabled
+            && !matches!(
+                a.status.as_str(),
+                "error" | "quota_paused" | "quota_exhausted"
+            )
+            && !is_account_401_expired(a)
+            && is_team_plan(a.plan_type.as_deref())
+            && (target_group_ids.is_empty()
+                || a.group_ids.iter().any(|g| target_group_ids.contains(g)));
+        if !healthy {
+            continue;
+        }
+        online_teams = online_teams.saturating_add(1);
+        used_slots = used_slots.saturating_add(a.used_slots);
+        let cap = a
+            .total_slots
+            .or_else(|| a.concurrency_limit.map(u64::from))
+            .unwrap_or(0);
+        total_slots = total_slots.saturating_add(cap);
+    }
+    let usage_percent = used_slots
+        .saturating_mul(100)
+        .checked_div(total_slots)
+        .map_or(0, |p| p.min(100) as u32);
+    TeamPoolLiveStats {
+        online_teams,
+        used_slots,
+        total_slots,
+        usage_percent,
+    }
+}
+
+/// 按补位模式计算本次巡检需要自动加号的数量与触发原因。
+pub fn compute_replenish_plan(
+    settings: &PoolSettings,
+    stats: &TeamPoolLiveStats,
+    recent_replenish_ms: &[u64],
+    now: u64,
+) -> (u32, &'static str) {
+    if !settings.watermark_enabled {
+        return (0, "");
+    }
+    let mode = settings.watermark_mode.as_str();
+    let check_count =
+        mode == crate::store::WATERMARK_MODE_COUNT || mode == crate::store::WATERMARK_MODE_BOTH;
+    let check_conc = mode == crate::store::WATERMARK_MODE_CONCURRENCY
+        || mode == crate::store::WATERMARK_MODE_BOTH;
+
+    let count_deficit = if check_count && settings.min_online_teams > 0 {
+        settings.min_online_teams.saturating_sub(stats.online_teams)
+    } else {
+        0
+    };
+
+    let mut conc_deficit = 0u32;
+    if check_conc {
+        let cooldown_ms = u64::from(settings.concurrency_cooldown_minutes) * 60_000;
+        let in_cooldown = cooldown_ms > 0
+            && recent_replenish_ms
+                .iter()
+                .copied()
+                .max()
+                .is_some_and(|last| now.saturating_sub(last) < cooldown_ms);
+        if !in_cooldown {
+            let triggered = if settings.concurrency_threshold_type
+                == crate::store::CONCURRENCY_THRESHOLD_PERCENT
+            {
+                stats.total_slots > 0
+                    && stats.used_slots.saturating_mul(100)
+                        >= stats
+                            .total_slots
+                            .saturating_mul(u64::from(settings.concurrency_threshold))
+            } else {
+                stats.used_slots > u64::from(settings.concurrency_threshold)
+            };
+            if triggered {
+                conc_deficit = settings.concurrency_add_count.clamp(1, 5);
+            }
+        }
+    }
+
+    if count_deficit == 0 && conc_deficit == 0 {
+        (0, "")
+    } else if conc_deficit > count_deficit {
+        (conc_deficit, "concurrency_replenish")
+    } else if count_deficit > 0 && conc_deficit > 0 {
+        (count_deficit, "watermark_replenish")
+    } else if conc_deficit > 0 {
+        (conc_deficit, "concurrency_replenish")
+    } else {
+        (count_deficit, "watermark_replenish")
+    }
+}
+
 /// 后台巡检（及手动「立即巡检 401」）：
 /// 1. 同步 CPR 账号状态，标出 401 待重登账号
 /// 2. 未配外部 Worker 时自动确保内置 2FA 引擎就绪；开启 `autoRelogin401` 且引擎就绪时自动原地重登 401 Team 账号
-/// 3. 开启 `watermarkEnabled` 时，目标分组在线 Team 数低于水位则从候补池自动补位
+/// 3. 开启 `watermarkEnabled` 时，按所选模式（在线数量水位 / 并发阈值 / 双条件）从候补池自动加号
 pub async fn run_reconcile_tick(
     host: &HostClient,
     runtime: &Arc<BuiltinRuntimeManager>,
@@ -1009,7 +1121,10 @@ pub async fn run_reconcile_tick(
         } else {
             vec![]
         };
-        let replenish_allowed = settings.watermark_enabled && settings.min_online_teams > 0;
+        let replenish_allowed = settings.watermark_enabled
+            && (settings.watermark_mode == crate::store::WATERMARK_MODE_CONCURRENCY
+                || settings.watermark_mode == crate::store::WATERMARK_MODE_BOTH
+                || settings.min_online_teams > 0);
         (relogin_ids, replenish_allowed, pool)
     };
 
@@ -1083,22 +1198,15 @@ pub async fn run_reconcile_tick(
             }
         }
 
-        // 阶段 2：可选水位自动补位（默认关闭）
+        // 阶段 2：可选自动补位加号（支持按在线数量 / 按并发阈值 / 双条件）
         if need_replenish_budget && actions_done < MAX_AUTO_ACTIONS_PER_TICK {
-            let online_teams = accounts
-                .iter()
-                .filter(|a| {
-                    a.enabled
-                        && a.status != "error"
-                        && !is_account_401_expired(a)
-                        && is_team_plan(a.plan_type.as_deref())
-                        && (settings.target_group_ids.is_empty()
-                            || a.group_ids
-                                .iter()
-                                .any(|g| settings.target_group_ids.contains(g)))
-                })
-                .count() as u32;
-            let mut deficit = settings.min_online_teams.saturating_sub(online_teams);
+            let live_stats = compute_team_live_stats(&accounts, &settings.target_group_ids);
+            let (mut deficit, replenish_reason) = compute_replenish_plan(
+                &settings,
+                &live_stats,
+                &pool_snapshot.recent_replenish_ms,
+                now,
+            );
             while deficit > 0
                 && actions_done < MAX_AUTO_ACTIONS_PER_TICK
                 && (pool_snapshot.recent_replenish_ms.len() as u32)
@@ -1139,7 +1247,7 @@ pub async fn run_reconcile_tick(
                     &settings,
                     &accounts,
                     &proxies,
-                    "watermark_replenish",
+                    replenish_reason,
                 )
                 .await;
                 let ok = res.is_ok();
@@ -1198,6 +1306,8 @@ mod tests {
             enabled,
             weight: 100,
             concurrency_limit: Some(20),
+            used_slots: 0,
+            total_slots: Some(20),
             outbound_proxy_id: None,
             outbound_proxy_name: None,
             outbound_proxy_endpoint: None,
@@ -1409,6 +1519,84 @@ mod tests {
         assert_eq!(
             extract_plan_type_from_tokens(&doc).as_deref(),
             Some("self_serve_business_prolite")
+        );
+    }
+
+    #[test]
+    fn computes_team_live_stats_and_count_or_concurrency_replenish_modes() {
+        let mut a1 = mk_acct("normal", None, None, true);
+        a1.used_slots = 12;
+        a1.total_slots = Some(20);
+        let mut a2 = mk_acct("normal", None, None, true);
+        a2.id = "acc_2".into();
+        a2.used_slots = 6;
+        a2.total_slots = Some(20);
+        // Quota paused / disabled / wrong group accounts must not count as healthy capacity
+        let mut paused = mk_acct("quota_paused", None, None, true);
+        paused.id = "acc_3".into();
+        paused.used_slots = 10;
+        let mut other_grp = mk_acct("normal", None, None, true);
+        other_grp.id = "acc_4".into();
+        other_grp.group_ids = vec!["grp_other".into()];
+        other_grp.used_slots = 15;
+
+        let stats = compute_team_live_stats(&[a1, a2, paused, other_grp], &["grp_1".into()]);
+        assert_eq!(stats.online_teams, 2);
+        assert_eq!(stats.used_slots, 18);
+        assert_eq!(stats.total_slots, 40);
+        assert_eq!(stats.usage_percent, 45);
+
+        // Mode 1: count watermark
+        let mut s = PoolSettings {
+            watermark_enabled: true,
+            watermark_mode: crate::store::WATERMARK_MODE_COUNT.into(),
+            min_online_teams: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[], 1_000_000),
+            (2, "watermark_replenish")
+        );
+
+        // Mode 2a: concurrency slots (> threshold)
+        s.watermark_mode = crate::store::WATERMARK_MODE_CONCURRENCY.into();
+        s.concurrency_threshold_type = crate::store::CONCURRENCY_THRESHOLD_SLOTS.into();
+        s.concurrency_threshold = 18;
+        s.concurrency_add_count = 2;
+        assert_eq!(compute_replenish_plan(&s, &stats, &[], 1_000_000), (0, ""));
+        s.concurrency_threshold = 17;
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[], 1_000_000),
+            (2, "concurrency_replenish")
+        );
+        // Cooldown blocks repeated concurrency burst triggers
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[900_000], 1_000_000),
+            (0, "")
+        );
+        // Once cooldown elapsed (5 min = 300_000ms), triggers again
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[600_000], 1_000_000),
+            (2, "concurrency_replenish")
+        );
+
+        // Mode 2b: concurrency percent (>= threshold%)
+        s.concurrency_threshold_type = crate::store::CONCURRENCY_THRESHOLD_PERCENT.into();
+        s.concurrency_threshold = 50;
+        assert_eq!(compute_replenish_plan(&s, &stats, &[], 1_000_000), (0, ""));
+        s.concurrency_threshold = 45;
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[], 1_000_000),
+            (2, "concurrency_replenish")
+        );
+
+        // Mode 3: both (whichever triggers)
+        s.watermark_mode = crate::store::WATERMARK_MODE_BOTH.into();
+        s.min_online_teams = 3;
+        s.concurrency_threshold = 80;
+        assert_eq!(
+            compute_replenish_plan(&s, &stats, &[], 1_000_000),
+            (1, "watermark_replenish")
         );
     }
 }

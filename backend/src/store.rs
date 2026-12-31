@@ -20,6 +20,33 @@ const MAX_LOGS: usize = 200;
 pub const LOGIN_FLOW_DIRECT_OAUTH: &str = "direct_oauth";
 pub const LOGIN_FLOW_WEB_LEGACY: &str = "web_legacy";
 
+pub const WATERMARK_MODE_COUNT: &str = "count";
+pub const WATERMARK_MODE_CONCURRENCY: &str = "concurrency";
+pub const WATERMARK_MODE_BOTH: &str = "both";
+
+pub const CONCURRENCY_THRESHOLD_SLOTS: &str = "slots";
+pub const CONCURRENCY_THRESHOLD_PERCENT: &str = "percent";
+
+fn default_watermark_mode() -> String {
+    WATERMARK_MODE_COUNT.to_owned()
+}
+
+fn default_concurrency_threshold_type() -> String {
+    CONCURRENCY_THRESHOLD_SLOTS.to_owned()
+}
+
+fn default_concurrency_threshold() -> u32 {
+    15
+}
+
+fn default_concurrency_add_count() -> u32 {
+    1
+}
+
+fn default_concurrency_cooldown_minutes() -> u32 {
+    5
+}
+
 fn default_login_flow_mode() -> String {
     LOGIN_FLOW_DIRECT_OAUTH.to_owned()
 }
@@ -121,10 +148,25 @@ pub struct PoolSettings {
     pub relogin_cooldown_minutes: u32,
     /// 连续失败达上限后自动暂停该凭据，避免死循环烧号
     pub max_consecutive_failures: u32,
-    /// 是否开启正常组最少在线 Team 水位自动补位（默认关闭）
+    /// 是否开启自动补位加号（默认关闭）
     pub watermark_enabled: bool,
-    /// 目标正常组最少保持在线的 Team 账号数量
+    /// 自动补位模式：`count`（按在线数量）/ `concurrency`（按并发阈值）/ `both`（任一满足即加号）
+    #[serde(default = "default_watermark_mode")]
+    pub watermark_mode: String,
+    /// 目标正常组最少保持在线的 Team 账号数量（`count` / `both` 模式使用）
     pub min_online_teams: u32,
+    /// 并发阈值类型：`slots`（当前在跑并发数 > 阈值）或 `percent`（并发占用率 ≥ 阈值%）
+    #[serde(default = "default_concurrency_threshold_type")]
+    pub concurrency_threshold_type: String,
+    /// 并发触发阈值（`slots` 模式下为并发数，`percent` 模式下为 1–100%）
+    #[serde(default = "default_concurrency_threshold")]
+    pub concurrency_threshold: u32,
+    /// 并发触发时单次自动加号数（1–5）
+    #[serde(default = "default_concurrency_add_count")]
+    pub concurrency_add_count: u32,
+    /// 并发触发加号后的冷却时间（分钟，避免短时流量尖峰连续重复加号）
+    #[serde(default = "default_concurrency_cooldown_minutes")]
+    pub concurrency_cooldown_minutes: u32,
     /// 每小时自动补位上限
     pub max_replenish_per_hour: u32,
     /// 上号后是否尝试联动 cpr-siwc 绑定 SIWC（按用户要求默认关闭）
@@ -151,7 +193,12 @@ impl Default for PoolSettings {
             relogin_cooldown_minutes: 30,
             max_consecutive_failures: 3,
             watermark_enabled: false,
+            watermark_mode: default_watermark_mode(),
             min_online_teams: 0,
+            concurrency_threshold_type: default_concurrency_threshold_type(),
+            concurrency_threshold: default_concurrency_threshold(),
+            concurrency_add_count: default_concurrency_add_count(),
+            concurrency_cooldown_minutes: default_concurrency_cooldown_minutes(),
             max_replenish_per_hour: 5,
             auto_bind_siwc: false,
         }
@@ -185,6 +232,23 @@ impl PoolSettings {
             .retain(|k, v| !k.trim().is_empty() && *v > 0);
         self.relogin_cooldown_minutes = self.relogin_cooldown_minutes.clamp(1, 1440);
         self.max_consecutive_failures = self.max_consecutive_failures.clamp(1, 20);
+        self.watermark_mode = match self.watermark_mode.trim() {
+            WATERMARK_MODE_CONCURRENCY => WATERMARK_MODE_CONCURRENCY.to_owned(),
+            WATERMARK_MODE_BOTH => WATERMARK_MODE_BOTH.to_owned(),
+            _ => WATERMARK_MODE_COUNT.to_owned(),
+        };
+        self.concurrency_threshold_type = match self.concurrency_threshold_type.trim() {
+            CONCURRENCY_THRESHOLD_PERCENT => CONCURRENCY_THRESHOLD_PERCENT.to_owned(),
+            _ => CONCURRENCY_THRESHOLD_SLOTS.to_owned(),
+        };
+        self.concurrency_threshold =
+            if self.concurrency_threshold_type == CONCURRENCY_THRESHOLD_PERCENT {
+                self.concurrency_threshold.clamp(1, 100)
+            } else {
+                self.concurrency_threshold.min(10_000)
+            };
+        self.concurrency_add_count = self.concurrency_add_count.clamp(1, 5);
+        self.concurrency_cooldown_minutes = self.concurrency_cooldown_minutes.min(1440);
         self.max_replenish_per_hour = self.max_replenish_per_hour.clamp(1, 60);
         self
     }

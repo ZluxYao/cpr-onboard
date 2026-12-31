@@ -1,5 +1,24 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.8`：自动补位升级双模式（按并发阈值自动加号 / 按在线数量）并重构设置弹窗为三分栏标签页
+
+- **需求**：用户截图设置弹窗，希望自动加号支持「按并发 > 设置的阈值自动加号」与「按设置的数量」两种模式，同时不要把全部设置项挤在一个长页面里。
+- **改动**：
+  - 后端 [host.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/host.rs)：`CprAccount` 补充解析 CPR `/api/admin/accounts` 的实时 `capacity.usedSlots` 与 `capacity.totalSlots`；
+  - 后端 [store.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/store.rs)：`PoolSettings` 新增向后兼容配置 `watermarkMode`（`count` / `concurrency` / `both`，默认 `count`）、`concurrencyThresholdType`（`slots` / `percent`，默认 `slots`）、`concurrencyThreshold`（默认 `15`）、`concurrencyAddCount`（1–5，默认 `1`）与 `concurrencyCooldownMinutes`（默认 `5`）；
+  - 后端 [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/main.rs)：
+    - 新增 `TeamPoolLiveStats`、`compute_team_live_stats`（自动剔除停用、异常、401、`quota_paused`/`quota_exhausted` 与非目标分组账号）与 `compute_replenish_plan`，在 `run_reconcile_tick` 中完整支持按数量、按并发阈值（在跑并发数 > N 或并发占用率 ≥ X%，含加号冷却与每小时上限）及双条件触发；
+    - `GET api/bootstrap` 同步返回 `teamLiveStats` 与 `recentReplenishCount`；
+    - 新增单元测试 `computes_team_live_stats_and_count_or_concurrency_replenish_modes`；
+  - 前端 [types.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/types.ts)、[App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue)、[style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)：
+    - 设置弹窗重构为 **「上号与规则 / 自动维护（401 / 补位）/ 登录与代理池」** 三个清晰标签页，外部 Worker 收纳至可折叠区域；
+    - 「自动维护」顶部实时展示目标分组健康 Team 数量、当前并发 `used / total (P%)` 及近 1 小时自动加号次数，补位卡片提供三档模式切换按钮、动态规则预览与按模式展开的专属字段；
+  - 版本与文档：递增至 `0.1.8`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)、[Cargo.lock](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.lock)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)），新增 [v0.1.8.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.8.md)，更新 [TASKS.md](file:///Users/zlux/subPlugin/cpr-onboard/TASKS.md)。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，452ms）通过；
+  - 后端：`cargo fmt --check` 通过、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo test --locked --offline`（12 项单测 + 1 项宿主兼容测试，13/13 全部通过）。
+- **未验证项**：未在独立浏览器实机打开 CPR 沙箱设置弹窗，也尚未在真实 CPR 宿主机验证并发超阈值自动加号，待推送发版后实测。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.7`：放开 CPR 宿主版本上限至 `>=3.70.0-rc.4`，支持 CPR 升级后自动启动
 
 - **问题**：CPR 升级至 `3.71.0` 时，原清单声明 `>=3.70.0-rc.4, <=3.70.0` 导致重启后保持未启动。

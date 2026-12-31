@@ -201,4 +201,55 @@ body {
   .kpi-val { font-size: 21px; }
   .dlg-grid2 { grid-template-columns: minmax(0, 1fr); }
   .dlg-grid3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live-stats-bar { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Tabbed Settings Modal & Dual-Mode Auto-Replenish */
+.set-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
+  padding: 4px; border-radius: 10px; background: var(--surface-fill); border: 1px solid var(--separator);
+}
+.set-tab {
+  height: 32px; padding: 0 10px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--label-2); font-size: 12.5px; font-weight: 500;
+  cursor: pointer; transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.set-tab:hover { color: var(--label); }
+.set-tab.active {
+  background: var(--surface); color: var(--accent-text); font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.switch-row.compact { background: var(--surface); padding: 8px 10px; }
+.live-stats-bar {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+  padding: 10px 12px; border-radius: 10px; background: var(--surface-fill); border: 1px solid var(--separator);
+}
+.ls-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ls-label { font-size: 11px; color: var(--label-3); }
+.ls-val { font-size: 14px; font-weight: 700; color: var(--label); }
+.mode-pills { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.mode-pill {
+  height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--separator-strong);
+  background: var(--surface); color: var(--label-2); font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: all 0.14s ease;
+}
+.mode-pill:hover { border-color: var(--accent); color: var(--label); }
+.mode-pill.active {
+  background: var(--accent-tint); border-color: var(--accent); color: var(--accent-text); font-weight: 600;
+}
+.sub-panel {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 11px;
+  border-radius: 8px; background: var(--surface); border: 1px solid var(--separator);
+}
+.sub-panel-title { font-size: 12px; font-weight: 600; color: var(--label-2); }
+.rule-preview {
+  padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+  background: var(--accent-tint); color: var(--accent-text);
+}
+.adv-box {
+  padding: 10px 12px; border-radius: 10px; background: var(--surface-fill); border: 1px solid var(--separator);
+}
+.adv-box summary {
+  cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--label-2);
 }

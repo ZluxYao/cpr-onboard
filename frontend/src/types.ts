@@ -23,6 +23,8 @@ declare global {
 export type EntryStatus = 'standby' | 'online' | 'relogin_needed' | 'needs_human' | 'disabled'
 
 export type LoginFlowMode = 'direct_oauth' | 'web_legacy'
+export type WatermarkMode = 'count' | 'concurrency' | 'both'
+export type ConcurrencyThresholdType = 'slots' | 'percent'
 
 export interface PoolSettings {
   workerUrl: string
@@ -42,9 +44,21 @@ export interface PoolSettings {
   reloginCooldownMinutes: number
   maxConsecutiveFailures: number
   watermarkEnabled: boolean
+  watermarkMode: WatermarkMode
   minOnlineTeams: number
+  concurrencyThresholdType: ConcurrencyThresholdType
+  concurrencyThreshold: number
+  concurrencyAddCount: number
+  concurrencyCooldownMinutes: number
   maxReplenishPerHour: number
   autoBindSiwc: boolean
+}
+
+export interface TeamPoolLiveStats {
+  onlineTeams: number
+  usedSlots: number
+  totalSlots: number
+  usagePercent: number
 }
 
 export interface CprAccount {
@@ -58,6 +72,8 @@ export interface CprAccount {
   enabled: boolean
   weight: number
   concurrencyLimit?: number | null
+  usedSlots?: number
+  totalSlots?: number | null
   outboundProxyId?: string | null
   outboundProxyName?: string | null
   outboundProxyEndpoint?: string | null
@@ -130,6 +146,8 @@ export interface BootstrapData {
   runningIds?: string[]
   syncWarning?: string | null
   settings: PoolSettings
+  teamLiveStats?: TeamPoolLiveStats
+  recentReplenishCount?: number
   summary: {
     total: number
     online: number

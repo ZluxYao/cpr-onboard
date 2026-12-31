@@ -181,6 +181,8 @@ pub struct CprAccount {
     pub enabled: bool,
     pub weight: u16,
     pub concurrency_limit: Option<u32>,
+    pub used_slots: u64,
+    pub total_slots: Option<u64>,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_name: Option<String>,
     pub outbound_proxy_endpoint: Option<String>,
@@ -262,6 +264,11 @@ pub async fn list_openai_accounts(host: &HostClient) -> Result<Vec<CprAccount>, 
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0),
+                used_slots: a["capacity"]["usedSlots"].as_u64().unwrap_or(0),
+                total_slots: a["capacity"]["totalSlots"]
+                    .as_u64()
+                    .filter(|&v| v > 0)
+                    .or_else(|| a["concurrencyLimit"].as_u64().filter(|&v| v > 0)),
                 outbound_proxy_id: a["outboundProxyId"].as_str().map(str::to_owned),
                 outbound_proxy_name: a["outboundProxySummary"]["name"]
                     .as_str()

@@ -207,6 +207,15 @@ async fn dispatch_route(
             rt.builtin.ensure_background(proxy_opt, false);
         }
 
+        let team_live_stats =
+            engine::compute_team_live_stats(&accounts, &settings.target_group_ids);
+        let one_hour_ago = now_ms().saturating_sub(3_600_000);
+        let recent_replenish_count = pool
+            .recent_replenish_ms
+            .iter()
+            .filter(|&&ts| ts >= one_hour_ago)
+            .count();
+
         return Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "engineMode": if settings.worker_url.trim().is_empty() { "builtin" } else { "external" },
@@ -214,6 +223,8 @@ async fn dispatch_route(
             "runningIds": running_ids,
             "syncWarning": sync_warning,
             "settings": settings,
+            "teamLiveStats": team_live_stats,
+            "recentReplenishCount": recent_replenish_count,
             "summary": {
                 "total": pool.items.len(),
                 "online": online,
