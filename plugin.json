@@ -3,10 +3,10 @@
   "publisher": "personal",
   "name": "cpr-onboard",
   "displayName": "CPR Team 上号",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "轻量级 Team 一键上号与候补池：免加密口令保管账号与 2FA、一键上号、实时 6 位验证码手工兜底、Team 401 自动原地重登与可选水位补位（SIWC 默认不启用）",
   "license": "MIT",
-  "engines": { "codex-proxy-rs": ">=3.70.0-rc.4, <=3.70.0" },
+  "engines": { "codex-proxy-rs": ">=3.70.0-rc.4" },
   "main": "bin/cpr-onboard",
   "runtime": "trustedProcess",
   "contributes": {

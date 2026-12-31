@@ -1,5 +1,15 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.7`：放开 CPR 宿主版本上限至 `>=3.70.0-rc.4`，支持 CPR 升级后自动启动
+
+- **问题**：CPR 升级至 `3.71.0` 时，原清单声明 `>=3.70.0-rc.4, <=3.70.0` 导致重启后保持未启动。
+- **改动**：
+  - [plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)：`engines.codex-proxy-rs` 改为 `>=3.70.0-rc.4`，版本递增至 `0.1.7`（同步更新 [Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)、[Cargo.lock](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.lock)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)）；
+  - [host_compatibility.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/tests/host_compatibility.rs)：新增 `!requirement.comparators.is_empty()` 校验并覆盖 `3.70.1 / 3.71.0 / 3.99.0 / 4.0.0`；
+  - 新增 [v0.1.7.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.7.md)，更新 [TASKS.md](file:///Users/zlux/subPlugin/cpr-onboard/TASKS.md)。
+- **验证**：`cargo fmt --check`、`cargo test --locked --offline`（11 项单测 + 1 项宿主兼容测试，12/12 通过）。
+- **未验证项**：待 GitHub Actions 发包后在真实 CPR `3.71.0` 宿主机升级并验证重启自动启动。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.6`：上号后自动按套餐改名（对齐 CPR 哨兵）与自动设置并发上限
 
 - **需求**：用户实测 `v0.1.5` 成功上号后，要求新号上完自动改名并自动修改并发量。
