@@ -1,5 +1,20 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.4`：杜绝带鉴权 CPR 代理静默回退直连、透明展示登录出口与自动 `socks5h://` 远端 DNS
+
+- **问题**：用户升级 `v0.1.3` 后，内置 2FA 引擎已成功跑通进入 `web_login` 阶段，并先在直连下返回明确诊断 `HTTP 403 security_check`；随后用户在账号上选择了带账密鉴权的 CPR 代理（`Imported proxy 5fb68cdd`），但因 CPR `/api/admin/proxies` 不暴露代理密码，`resolve_worker_proxy` 静默返回 `None` 回退到了服务器直连，导致仍旧报相同 403 且页面未提示未走代理。
+- **改动**：
+  - 后端 [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs)：
+    - 将 `resolve_worker_proxy` 升级为强类型 `ResolvedLoginProxy`（`ExplicitUrl` / `CprPublicEndpoint` / `CprProxyNeedsAuth` / `Direct`）；所选 CPR 代理带鉴权且未配置登录代理 URL 时直接返回清晰引导错误（不静默走直连、不扣失败计数、不标需人工介入）；
+    - 新增 `normalize_login_proxy_url` 自动将 `socks5://` 归一为 `socks5h://`（远端 DNS，防国内服务器 DNS 污染）；
+    - 新增 `mask_proxy_for_display`（去除账密仅留 `scheme://host:port`），在所有登录成功/失败日志与报错中附带 `[登录出口：...]`；新增单测覆盖；
+  - 前端 [App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue) & [style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)：下拉代理列表标注 `[带鉴权]`；主表「出口代理」列及移动端卡片实时显示脱敏后的「登录出口」或在带鉴权未配登录代理时显示橙色提醒；
+  - 版本与文档：升级至 `0.1.4`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)），新增 [v0.1.4.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.4.md)，同步更新 `TASKS.md`。
+- **验证**：
+  - 后端：`cargo fmt --check`、`cargo test --locked --offline`（10/10 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 告警）；
+  - 前端：`pnpm --dir frontend build`（`vue-tsc --noEmit && vite build`）通过；CI 版本一致性校验通过。
+- **未验证项**：本机未开启 Chrome 远程调试，UI 变更未做浏览器自动化截图；待用户填入带账密的登录代理 URL 实测（在现有 `v0.1.3` 或推送后的 `v0.1.4` 均可直接验证）。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.3`：深度全链路审计与根治「登录中止于阶段 starting」、并发卡顿及手机端裁切
 
 - **问题**：用户在真实 CPR 宿主机安装 `v0.1.2`（顶部已显示 `● 内置 2FA 引擎就绪`）后点击「一键上号」，持续报 **`登录中止于阶段 starting`**；同时手机端表格左右严重裁切，请求全面彻底排查。

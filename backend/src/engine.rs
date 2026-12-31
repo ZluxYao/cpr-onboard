@@ -143,32 +143,73 @@ pub fn pick_outbound_proxy(
     None
 }
 
-/// 决定传给 2FA Worker 的登录代理 URL：单号指定 > 设置默认 Worker 代理 > 无认证 CPR 代理 endpoint
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedLoginProxy {
+    ExplicitUrl(String),
+    CprPublicEndpoint { name: String, url: String },
+    CprProxyNeedsAuth { name: String },
+    Direct,
+}
+
+/// 将 `socks5://` 归一为 `socks5h://`（与 CPR 自身策略一致，避免服务器本地 DNS 污染）
+pub fn normalize_login_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("SOCKS5://") {
+        format!("socks5h://{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 脱敏展示代理出口地址（严禁暴露用户名/密码）
+pub fn mask_proxy_for_display(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw.trim()) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.as_str().trim_end_matches('/').to_owned();
+    }
+    "<已配置代理>".to_owned()
+}
+
+/// 决定传给 2FA 引擎的登录代理：单号指定 > 设置默认登录代理 > 无鉴权 CPR 代理 endpoint；
+/// 若所选 CPR 代理带账密鉴权且未填登录代理 URL，则显式返回 `CprProxyNeedsAuth`，绝不静默回退到服务器直连。
 pub fn resolve_worker_proxy(
     entry: &CredentialEntry,
     settings: &PoolSettings,
     chosen_proxy_id: Option<&str>,
     proxies: &[CprProxy],
-) -> Option<String> {
+) -> ResolvedLoginProxy {
     if let Some(u) = entry
         .worker_proxy_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(u.to_owned());
+        return ResolvedLoginProxy::ExplicitUrl(normalize_login_proxy_url(u));
     }
     if !settings.worker_proxy_url.trim().is_empty() {
-        return Some(settings.worker_proxy_url.trim().to_owned());
+        return ResolvedLoginProxy::ExplicitUrl(normalize_login_proxy_url(
+            &settings.worker_proxy_url,
+        ));
     }
     if let Some(pid) = chosen_proxy_id
         && let Some(p) = proxies.iter().find(|p| p.id == pid && p.enabled)
-        && !p.has_authentication
-        && !p.endpoint.trim().is_empty()
     {
-        return Some(p.endpoint.trim().to_owned());
+        if p.has_authentication {
+            return ResolvedLoginProxy::CprProxyNeedsAuth {
+                name: p.name.clone(),
+            };
+        }
+        if !p.endpoint.trim().is_empty() {
+            return ResolvedLoginProxy::CprPublicEndpoint {
+                name: p.name.clone(),
+                url: normalize_login_proxy_url(&p.endpoint),
+            };
+        }
     }
-    None
+    ResolvedLoginProxy::Direct
 }
 
 /// 执行单条凭据的一键上号或 401 原地重登（默认使用内置托管 2FA 引擎；若配置了外部 Worker 地址则优先走外部 Worker）
@@ -210,7 +251,36 @@ pub async fn execute_entry_via_worker(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| entry.email.clone());
 
-    let worker_proxy = resolve_worker_proxy(entry, settings, chosen_proxy_id.as_deref(), proxies);
+    let resolved_proxy = resolve_worker_proxy(entry, settings, chosen_proxy_id.as_deref(), proxies);
+    let (worker_proxy, route_label) = match resolved_proxy {
+        ResolvedLoginProxy::ExplicitUrl(url) => {
+            let label = format!("代理 {}", mask_proxy_for_display(&url));
+            (Some(url), label)
+        }
+        ResolvedLoginProxy::CprPublicEndpoint { name, url } => {
+            let label = format!("CPR 代理 {name} ({})", mask_proxy_for_display(&url));
+            (Some(url), label)
+        }
+        ResolvedLoginProxy::CprProxyNeedsAuth { name } => {
+            let msg = format!(
+                "已选 CPR 代理「{name}」带有账密鉴权，CPR 接口不会向插件暴露代理密码，无法在登录阶段自动复用。请点「设置 → 默认登录 / 下载代理 URL」（或本行「编辑 → 单号登录代理 URL」）填入完整代理地址（如 http://user:pass@ip:port 或 socks5h://...），保存后再点一键上号。"
+            );
+            entry.last_error = Some(msg.clone());
+            entry.updated_at_ms = now_ms();
+            append_log(
+                host,
+                now_ms(),
+                trigger_kind,
+                &entry.email,
+                entry.cpr_account_id.clone(),
+                false,
+                &msg,
+            )
+            .await;
+            return Err(fault(msg));
+        }
+        ResolvedLoginProxy::Direct => (None, "服务器直连".to_owned()),
+    };
     let use_external = !settings.worker_url.trim().is_empty();
 
     let (started_flow_id, outcome) = if use_external {
@@ -342,11 +412,11 @@ pub async fn execute_entry_via_worker(
 
             let msg = if is_relogin {
                 format!(
-                    "401 原地重登成功（第 {} 次，保留原分组与代理）",
+                    "401 原地重登成功（第 {} 次，保留原分组与代理，登录出口：{route_label}）",
                     entry.relogin_count
                 )
             } else {
-                "一键上号成功并已加入目标分组".into()
+                format!("一键上号成功并已加入目标分组（登录出口：{route_label}）")
             };
             append_log(
                 host,
@@ -367,7 +437,8 @@ pub async fn execute_entry_via_worker(
             }))
         }
         Ok(res) => {
-            entry.last_error = Some(res.message.clone());
+            let full_msg = format!("{} [登录出口：{route_label}]", res.message);
+            entry.last_error = Some(full_msg.clone());
             if res.needs_human {
                 entry.status = EntryStatus::NeedsHuman;
             } else {
@@ -384,13 +455,14 @@ pub async fn execute_entry_via_worker(
                 &entry.email,
                 entry.cpr_account_id.clone(),
                 false,
-                &res.message,
+                &full_msg,
             )
             .await;
-            Err(fault(res.message))
+            Err(fault(full_msg))
         }
         Err(err) => {
-            entry.last_error = Some(err.message.clone());
+            let full_msg = format!("{} [登录出口：{route_label}]", err.message);
+            entry.last_error = Some(full_msg.clone());
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             if entry.consecutive_failures >= settings.max_consecutive_failures {
                 entry.status = EntryStatus::NeedsHuman;
@@ -403,10 +475,10 @@ pub async fn execute_entry_via_worker(
                 &entry.email,
                 entry.cpr_account_id.clone(),
                 false,
-                &err.message,
+                &full_msg,
             )
             .await;
-            Err(err)
+            Err(fault(full_msg))
         }
     }
 }
@@ -701,5 +773,53 @@ mod tests {
         let recovered = mk_acct("normal", None, None, true);
         assert!(sync_pool_with_cpr(&mut pool, &[recovered]));
         assert_eq!(pool.items[0].status, EntryStatus::Online);
+    }
+
+    #[test]
+    fn resolve_worker_proxy_never_silently_drops_auth_proxy_and_masks_secrets() {
+        let proxies = vec![
+            CprProxy {
+                id: "px_auth".into(),
+                name: "Imported proxy 5fb68cdd".into(),
+                endpoint: "http://1.2.3.4:8080".into(),
+                enabled: true,
+                has_authentication: true,
+                country: Some("US".into()),
+                account_count: 1,
+            },
+            CprProxy {
+                id: "px_open".into(),
+                name: "Open Socks".into(),
+                endpoint: "socks5://5.6.7.8:1080".into(),
+                enabled: true,
+                has_authentication: false,
+                country: Some("US".into()),
+                account_count: 0,
+            },
+        ];
+        let entry = CredentialEntry::default();
+        let mut settings = PoolSettings::default();
+        assert_eq!(
+            resolve_worker_proxy(&entry, &settings, Some("px_auth"), &proxies),
+            ResolvedLoginProxy::CprProxyNeedsAuth {
+                name: "Imported proxy 5fb68cdd".into()
+            }
+        );
+        assert_eq!(
+            resolve_worker_proxy(&entry, &settings, Some("px_open"), &proxies),
+            ResolvedLoginProxy::CprPublicEndpoint {
+                name: "Open Socks".into(),
+                url: "socks5h://5.6.7.8:1080".into(),
+            }
+        );
+        settings.worker_proxy_url = "socks5://alice:secret@9.9.9.9:1080".into();
+        let resolved = resolve_worker_proxy(&entry, &settings, Some("px_auth"), &proxies);
+        assert_eq!(
+            resolved,
+            ResolvedLoginProxy::ExplicitUrl("socks5h://alice:secret@9.9.9.9:1080".into())
+        );
+        let masked = mask_proxy_for_display("socks5h://alice:secret@9.9.9.9:1080");
+        assert_eq!(masked, "socks5h://9.9.9.9:1080");
+        assert!(!masked.contains("alice") && !masked.contains("secret"));
     }
 }

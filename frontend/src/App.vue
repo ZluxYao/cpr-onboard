@@ -106,7 +106,7 @@ const proxyOptions = computed(() => {
     { value: '', label: '自动 / 跟随设置' },
     ...list.map(p => ({
       value: p.id,
-      label: `${p.country ? `[${p.country}] ` : ''}${p.name}${p.enabled ? '' : ' [已停用]'}`,
+      label: `${p.country ? `[${p.country}] ` : ''}${p.name}${p.hasAuthentication ? ' [带鉴权]' : ''}${p.enabled ? '' : ' [已停用]'}`,
     })),
   ]
 })
@@ -172,6 +172,37 @@ function statusMeta(item: CredentialItem): { text: string; tone: string } {
     default:
       return { text: '候补待上号', tone: 'tone-info' }
   }
+}
+
+function maskProxyUrl(raw?: string | null): string {
+  const s = (raw || '').trim()
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    u.username = ''
+    u.password = ''
+    return u.toString().replace(/\/$/, '')
+  } catch {
+    return '已配置登录代理'
+  }
+}
+
+function loginProxyMeta(item: CredentialItem): { text: string; warn: boolean } {
+  const explicit = (item.workerProxyUrl || '').trim() || (data.value?.settings.workerProxyUrl || '').trim()
+  if (explicit) {
+    return { text: `登录出口：${maskProxyUrl(explicit)}`, warn: false }
+  }
+  const chosenId = item.cprAccount?.outboundProxyId || item.outboundProxyId || (data.value?.settings.defaultProxyIds[0] || '')
+  if (chosenId) {
+    const p = data.value?.proxies.find(x => x.id === chosenId && x.enabled)
+    if (p?.hasAuthentication) {
+      return { text: '带鉴权：需在设置/编辑填登录代理 URL', warn: true }
+    }
+    if (p?.endpoint) {
+      return { text: `登录复用：${maskProxyUrl(p.endpoint)}`, warn: false }
+    }
+  }
+  return { text: '登录出口：服务器直连', warn: false }
 }
 
 function proxyNameOf(item: CredentialItem): string {
@@ -830,6 +861,7 @@ onUnmounted(() => {
                   </td>
                   <td>
                     <span class="tag-chip">{{ proxyNameOf(item) }}</span>
+                    <div :class="loginProxyMeta(item).warn ? 'proxy-warn' : 'meta-sub'">{{ loginProxyMeta(item).text }}</div>
                   </td>
                   <td>
                     <div class="row-actions">
@@ -905,6 +937,7 @@ onUnmounted(() => {
                 </div>
                 <span v-else class="meta-sub">{{ item.hasTotp ? '2FA 密钥格式无效' : '未配置 2FA' }}</span>
                 <span class="tag-chip">代理：{{ proxyNameOf(item) }}</span>
+                <span :class="loginProxyMeta(item).warn ? 'proxy-warn' : 'meta-sub'">{{ loginProxyMeta(item).text }}</span>
               </div>
               <div class="mobile-card-actions">
                 <ZButton
