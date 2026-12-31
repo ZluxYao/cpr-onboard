@@ -24,7 +24,14 @@ import {
 import ViewportDialog from './components/ViewportDialog.vue'
 import { api } from './api'
 import { copyText, selectElementText } from './clipboard'
-import type { BootstrapData, CredentialItem, EntryStatus, ManualStartResult, PoolSettings } from './types'
+import type {
+  BootstrapData,
+  CredentialItem,
+  EntryStatus,
+  ManualStartResult,
+  PoolSettings,
+  ProxyPreflightItem,
+} from './types'
 
 const data = ref<BootstrapData | null>(null)
 const loading = ref(false)
@@ -77,6 +84,8 @@ const settingsDraft = ref<PoolSettings>({
   workerUrl: '',
   workerToken: '',
   workerProxyUrl: '',
+  loginFlowMode: 'direct_oauth',
+  forceIpv4: true,
   targetGroupIds: [],
   defaultProxyIds: [],
   defaultWeight: 100,
@@ -97,6 +106,28 @@ const settingsMinOnlineInput = ref('0')
 const settingsMaxHourInput = ref('5')
 const settingsError = ref('')
 const workerTestMsg = ref('')
+const preflightItems = ref<ProxyPreflightItem[]>([])
+
+const loginFlowOptions = [
+  { value: 'direct_oauth', label: '直连 auth.openai.com OAuth（推荐，跳过 chatgpt.com 首页）' },
+  { value: 'web_legacy', label: '经典 chatgpt.com Web 流程（兼容模式）' },
+]
+
+function parseProxyLines(raw?: string | null): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const line of (raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+const settingsProxyCount = computed(() => parseProxyLines(settingsDraft.value.workerProxyUrl).length)
 
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
@@ -188,15 +219,25 @@ function maskProxyUrl(raw?: string | null): string {
 }
 
 function loginProxyMeta(item: CredentialItem): { text: string; warn: boolean } {
-  const explicit = (item.workerProxyUrl || '').trim() || (data.value?.settings.workerProxyUrl || '').trim()
-  if (explicit) {
-    return { text: `登录出口：${maskProxyUrl(explicit)}`, warn: false }
+  const entryPool = parseProxyLines(item.workerProxyUrl)
+  if (entryPool.length > 1) {
+    return { text: `单号代理池 ${entryPool.length} 条轮换（首条 ${maskProxyUrl(entryPool[0])}）`, warn: false }
+  }
+  if (entryPool.length === 1) {
+    return { text: `登录出口：${maskProxyUrl(entryPool[0])}`, warn: false }
+  }
+  const globalPool = parseProxyLines(data.value?.settings.workerProxyUrl)
+  if (globalPool.length > 1) {
+    return { text: `代理池 ${globalPool.length} 条轮换（首条 ${maskProxyUrl(globalPool[0])}）`, warn: false }
+  }
+  if (globalPool.length === 1) {
+    return { text: `登录出口：${maskProxyUrl(globalPool[0])}`, warn: false }
   }
   const chosenId = item.cprAccount?.outboundProxyId || item.outboundProxyId || (data.value?.settings.defaultProxyIds[0] || '')
   if (chosenId) {
     const p = data.value?.proxies.find(x => x.id === chosenId && x.enabled)
     if (p?.hasAuthentication) {
-      return { text: '带鉴权：需在设置/编辑填登录代理 URL', warn: true }
+      return { text: `自动走 CPR 宿主通道（免填账密）`, warn: false }
     }
     if (p?.endpoint) {
       return { text: `登录复用：${maskProxyUrl(p.endpoint)}`, warn: false }
@@ -474,6 +515,8 @@ function openSettings() {
     workerUrl: cur?.workerUrl || '',
     workerToken: cur?.workerToken || '',
     workerProxyUrl: cur?.workerProxyUrl || '',
+    loginFlowMode: cur?.loginFlowMode === 'web_legacy' ? 'web_legacy' : 'direct_oauth',
+    forceIpv4: cur?.forceIpv4 ?? true,
     targetGroupIds: [...(cur?.targetGroupIds ?? [])],
     defaultProxyIds: [...(cur?.defaultProxyIds ?? [])],
     defaultWeight: cur?.defaultWeight ?? 100,
@@ -494,7 +537,27 @@ function openSettings() {
   settingsMaxHourInput.value = String(settingsDraft.value.maxReplenishPerHour)
   settingsError.value = ''
   workerTestMsg.value = ''
+  preflightItems.value = []
   settingsOpen.value = true
+}
+
+async function runProxyPreflight() {
+  settingsError.value = ''
+  preflightItems.value = []
+  pending.value = 'preflight-proxies'
+  try {
+    const res = await api.preflightProxies({
+      workerProxyUrl: settingsDraft.value.workerProxyUrl,
+      defaultProxyIds: settingsDraft.value.defaultProxyIds,
+      loginFlowMode: settingsDraft.value.loginFlowMode,
+      forceIpv4: settingsDraft.value.forceIpv4,
+    })
+    preflightItems.value = res.items
+  } catch (e) {
+    settingsError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
 }
 
 function toggleGroupSelection(id: string) {
@@ -656,6 +719,9 @@ onUnmounted(() => {
             :title="data.builtinRuntime.message"
           >
             ● 内置引擎未就绪
+          </span>
+          <span v-if="data" class="tag-chip" :title="data.settings.loginFlowMode === 'web_legacy' ? '经典 chatgpt.com Web 登录入口' : '直连 auth.openai.com/oauth/authorize（跳过 chatgpt.com 首页）'">
+            {{ data.settings.loginFlowMode === 'web_legacy' ? 'Web 流程' : '直连 OAuth' }}{{ data.settings.forceIpv4 ? ' · IPv4' : '' }}
           </span>
         </div>
         <p class="subtitle">
@@ -1140,8 +1206,13 @@ onUnmounted(() => {
           <ZSelect v-model="editDraft.outboundProxyId" :options="proxyOptions" />
         </div>
         <div class="dlg-field">
-          <label class="dlg-label">单号 Worker 登录代理 URL（可选，覆盖默认）</label>
-          <ZInput v-model="editDraft.workerProxyUrl" placeholder="如 http://user:pass@host:port 或 socks5://..." />
+          <label class="dlg-label">单号登录代理（可选，覆盖全局代理池，支持单条或多行）</label>
+          <textarea
+            v-model="editDraft.workerProxyUrl"
+            class="cb-textarea"
+            rows="2"
+            placeholder="如 http://user:pass@host:port 或 socks5h://user:pass@host:port"
+          />
         </div>
         <div class="dlg-field">
           <label class="dlg-label">备注</label>
@@ -1186,9 +1257,46 @@ onUnmounted(() => {
             留空「外部 Worker URL」即自动使用<b>内置托管无浏览器 2FA 引擎</b>（首次自动下载校验约 75 MB 便携运行包，之后秒就绪，无需额外启动 Worker）。
           </p>
           <div class="dlg-field">
-            <label class="dlg-label">默认登录 / 下载代理 URL（可选）</label>
-            <ZInput v-model="settingsDraft.workerProxyUrl" placeholder="http://user:pass@host:port 或 socks5://...（直连畅通可留空）" />
-            <p class="dlg-help">服务器直连 chatgpt.com 受限、触发风控校验，或 CPR 代理带账密鉴权（列表不暴露密码）时，请在此填写完整登录代理地址。</p>
+            <label class="dlg-label">登录入口模式</label>
+            <ZSelect v-model="settingsDraft.loginFlowMode" :options="loginFlowOptions" />
+            <p class="dlg-help">推荐保持「直连 auth.openai.com OAuth」，可跳过 chatgpt.com 首页额外拦截；若遇人机校验，仍安全交由「手工授权」完成。</p>
+          </div>
+          <div class="dlg-field">
+            <div class="field-head-row">
+              <label class="dlg-label">登录 / 下载代理池（可选，每行一条，自动轮换）</label>
+              <div class="pill-row">
+                <span v-if="settingsProxyCount > 0" class="tag-chip tone-info">已填 {{ settingsProxyCount }} 条</span>
+                <ZButton size="small" :loading="pending === 'preflight-proxies'" :disabled="!!pending" @click="runProxyPreflight">
+                  {{ settingsProxyCount > 0 ? '检测代理池' : ((data?.proxies ?? []).some(x => x.enabled) ? '检测 CPR 代理' : '检测直连连通性') }}
+                </ZButton>
+              </div>
+            </div>
+            <textarea
+              v-model="settingsDraft.workerProxyUrl"
+              class="cb-textarea"
+              rows="3"
+              placeholder="可留空（已选 CPR 代理将自动通过宿主通道复用，免填密码）；&#10;若需启用 curl_cffi Chrome 指纹或多条轮换，每行填一条完整代理：&#10;http://user:pass@ip:port"
+            />
+            <p class="dlg-help">留空时自动通过 CPR 官方宿主通道复用已选代理（带账密也免重填）；在此填写完整代理地址时可启用 curl_cffi Chrome TLS 指纹并支持多条轮换（仅网络/连接异常自动切换下一条；风控立即停止）。</p>
+            <div v-if="preflightItems.length" class="preflight-list">
+              <div v-for="(pf, idx) in preflightItems" :key="`pf-${idx}`" class="preflight-row">
+                <div class="preflight-main">
+                  <span class="tag-chip" :class="pf.ok ? 'tone-green' : (pf.blocked ? 'tone-warning' : 'tone-danger')">
+                    {{ pf.ok ? '可连通' : (pf.blocked ? '触发风控' : '连接失败') }}
+                  </span>
+                  <code class="mono">{{ pf.proxyDisplay }}</code>
+                  <span class="meta-sub">{{ pf.latencyMs }}ms{{ pf.usedCurlCffi ? '' : ' · 基础探针' }}</span>
+                </div>
+                <div class="preflight-msg">{{ pf.message }}</div>
+              </div>
+            </div>
+          </div>
+          <div class="switch-row">
+            <div class="switch-row-text">
+              <b>强制 IPv4 出站（CURL_CFFI_IP_FAMILY=4）</b>
+              <span>避免部分 SOCKS5 / 双栈代理访问 IPv6 报 TLS 握手异常（WRONG_VERSION_NUMBER）；纯 IPv6 代理请关闭。</span>
+            </div>
+            <ZSwitch v-model="settingsDraft.forceIpv4" />
           </div>
           <div class="dlg-grid2">
             <div class="dlg-field">

@@ -2,6 +2,7 @@
 
 mod engine;
 mod host;
+mod host_proxy_bridge;
 mod runtime;
 mod store;
 mod totp;
@@ -15,10 +16,11 @@ use crate::{
         CreateAccountSettings, complete_oauth, fault, list_groups, list_openai_accounts,
         list_proxies, now_ms, now_secs, set_account_enabled, start_oauth, test_worker_health,
     },
-    runtime::BuiltinRuntimeManager,
+    runtime::{BuiltinRuntimeManager, preflight_cpr_host_proxies},
     store::{
         EntryStatus, PoolSettings, append_log, load_logs, load_pool, load_settings,
-        parse_import_lines, save_logs, save_pool, save_settings, upsert_import_entries,
+        parse_import_lines, parse_login_proxy_pool, save_logs, save_pool, save_settings,
+        upsert_import_entries,
     },
     totp::{generate_totp, normalize_totp_secret},
 };
@@ -36,7 +38,7 @@ use gateway_plugin_sdk::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
 };
 use tokio::sync::Mutex;
 
@@ -47,6 +49,8 @@ struct Runtime {
     in_flight: Mutex<BTreeSet<String>>,
     /// 防止重叠的后台巡检同时执行
     reconcile_lock: Mutex<()>,
+    /// 登录代理池轮询游标
+    proxy_cursor: AtomicUsize,
     builtin: Arc<BuiltinRuntimeManager>,
 }
 
@@ -55,6 +59,7 @@ fn management_registration() -> ManagementRegistration {
         ("GET", "api/bootstrap"),
         ("POST", "api/settings"),
         ("POST", "api/worker/test"),
+        ("POST", "api/proxies/preflight"),
         ("POST", "api/runtime/prepare"),
         ("POST", "api/pool/import"),
         ("POST", "api/pool/update"),
@@ -195,8 +200,9 @@ async fn dispatch_route(
             .count();
 
         if settings.worker_url.trim().is_empty() {
-            let proxy_opt = (!settings.worker_proxy_url.trim().is_empty())
-                .then(|| settings.worker_proxy_url.trim().to_owned());
+            let proxy_opt = parse_login_proxy_pool(&settings.worker_proxy_url)
+                .into_iter()
+                .next();
             rt.builtin.ensure_background(proxy_opt, false);
         }
 
@@ -228,8 +234,9 @@ async fn dispatch_route(
             serde_json::from_value(body).map_err(|e| fault(format!("设置格式无效：{e}")))?;
         let saved = save_settings(host, &next).await?;
         if saved.worker_url.trim().is_empty() {
-            let proxy_opt = (!saved.worker_proxy_url.trim().is_empty())
-                .then(|| saved.worker_proxy_url.trim().to_owned());
+            let proxy_opt = parse_login_proxy_pool(&saved.worker_proxy_url)
+                .into_iter()
+                .next();
             rt.builtin.ensure_background(proxy_opt, false);
         }
         return Ok(json!({
@@ -239,10 +246,68 @@ async fn dispatch_route(
         }));
     }
 
+    if route == ("POST", "api/proxies/preflight") {
+        let body = parse_body(payload)?;
+        let cur = load_settings(host).await?;
+        let raw_proxies = body["workerProxyUrl"]
+            .as_str()
+            .unwrap_or(&cur.worker_proxy_url);
+        let flow_mode = body["loginFlowMode"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.login_flow_mode);
+        let force_ipv4 = body["forceIpv4"].as_bool().unwrap_or(cur.force_ipv4);
+        let pool = parse_login_proxy_pool(raw_proxies);
+        let items = if !pool.is_empty() {
+            rt.builtin
+                .preflight_proxies(&pool, flow_mode, force_ipv4)
+                .await?
+        } else {
+            // 未手填代理池时，自动通过 CPR 官方 `host.http.proxy` 预检已选 CPR 代理（免填密码）
+            let req_proxy_ids: Vec<String> = body["defaultProxyIds"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| cur.default_proxy_ids.clone());
+            let all_proxies = list_proxies(host).await.unwrap_or_default();
+            let selected_cpr: Vec<_> = if !req_proxy_ids.is_empty() {
+                all_proxies
+                    .into_iter()
+                    .filter(|p| p.enabled && req_proxy_ids.contains(&p.id))
+                    .collect()
+            } else {
+                all_proxies
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .take(5)
+                    .collect()
+            };
+            if !selected_cpr.is_empty() {
+                preflight_cpr_host_proxies(host, &selected_cpr, flow_mode).await
+            } else {
+                rt.builtin
+                    .preflight_proxies(&[], flow_mode, force_ipv4)
+                    .await?
+            }
+        };
+        return Ok(json!({
+            "ok": true,
+            "loginFlowMode": flow_mode,
+            "forceIpv4": force_ipv4,
+            "items": items,
+        }));
+    }
+
     if route == ("POST", "api/runtime/prepare") {
         let cur = load_settings(host).await?;
-        let proxy_opt = (!cur.worker_proxy_url.trim().is_empty())
-            .then(|| cur.worker_proxy_url.trim().to_owned());
+        let proxy_opt = parse_login_proxy_pool(&cur.worker_proxy_url)
+            .into_iter()
+            .next();
         rt.builtin.ensure_background(proxy_opt, true);
         return Ok(json!({
             "ok": true,
@@ -261,12 +326,11 @@ async fn dispatch_route(
         if url.trim().is_empty() {
             let proxy_opt = body["workerProxyUrl"]
                 .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+                .and_then(|s| parse_login_proxy_pool(s).into_iter().next())
                 .or_else(|| {
-                    (!cur.worker_proxy_url.trim().is_empty())
-                        .then(|| cur.worker_proxy_url.trim().to_owned())
+                    parse_login_proxy_pool(&cur.worker_proxy_url)
+                        .into_iter()
+                        .next()
                 });
             let mut st = rt.builtin.status();
             if st.state == "ready" {
@@ -524,6 +588,7 @@ async fn dispatch_route(
             let exec_res = execute_entry_via_worker(
                 host,
                 &rt.builtin,
+                &rt.proxy_cursor,
                 &mut working,
                 &settings,
                 &accounts,
@@ -718,7 +783,14 @@ async fn dispatch_route(
 
     if route == ("POST", "api/pool/tick") {
         let _guard = rt.reconcile_lock.lock().await;
-        return run_reconcile_tick(host, &rt.builtin, &rt.state_lock, &rt.in_flight).await;
+        return run_reconcile_tick(
+            host,
+            &rt.builtin,
+            &rt.proxy_cursor,
+            &rt.state_lock,
+            &rt.in_flight,
+        )
+        .await;
     }
 
     if route == ("POST", "api/logs/clear") {
@@ -750,6 +822,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_lock: Mutex::new(()),
         in_flight: Mutex::new(BTreeSet::new()),
         reconcile_lock: Mutex::new(()),
+        proxy_cursor: AtomicUsize::new(0),
         builtin: BuiltinRuntimeManager::new(),
     });
     // 插件启动即在后台准备内置 2FA 便携引擎（已缓存则 0ms 直接就绪）
@@ -767,8 +840,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(_guard) = rt.reconcile_lock.try_lock() else {
                     return Ok(TypedReply::new(Empty {}));
                 };
-                let _ = run_reconcile_tick(&call.host, &rt.builtin, &rt.state_lock, &rt.in_flight)
-                    .await;
+                let _ = run_reconcile_tick(
+                    &call.host,
+                    &rt.builtin,
+                    &rt.proxy_cursor,
+                    &rt.state_lock,
+                    &rt.in_flight,
+                )
+                .await;
                 Ok(TypedReply::new(Empty {}))
             }
         })?
@@ -791,6 +870,7 @@ mod tests {
             ("GET", "api/bootstrap"),
             ("POST", "api/settings"),
             ("POST", "api/worker/test"),
+            ("POST", "api/proxies/preflight"),
             ("POST", "api/runtime/prepare"),
             ("POST", "api/pool/import"),
             ("POST", "api/pool/update"),

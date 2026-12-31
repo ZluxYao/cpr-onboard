@@ -17,6 +17,45 @@ const KEY_ENTRIES: &str = "entries";
 const KEY_LOGS: &str = "events";
 const MAX_LOGS: usize = 200;
 
+pub const LOGIN_FLOW_DIRECT_OAUTH: &str = "direct_oauth";
+pub const LOGIN_FLOW_WEB_LEGACY: &str = "web_legacy";
+
+fn default_login_flow_mode() -> String {
+    LOGIN_FLOW_DIRECT_OAUTH.to_owned()
+}
+
+fn default_force_ipv4() -> bool {
+    true
+}
+
+/// 将 `socks5://` 归一为 `socks5h://`（避免服务器本地 DNS 污染）
+pub fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("SOCKS5://") {
+        format!("socks5h://{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 解析多行登录代理池（支持 `#` 注释与空行，自动将 `socks5://` 归一为 `socks5h://` 并按顺序去重）
+pub fn parse_login_proxy_pool(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let normalized = normalize_proxy_url(trimmed);
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PoolSettings {
@@ -24,8 +63,14 @@ pub struct PoolSettings {
     pub worker_url: String,
     /// Worker 可选 Bearer Token
     pub worker_token: String,
-    /// 给 2FA Worker 使用的默认登录代理（当 CPR 代理带鉴权时作为登录阶段出口）
+    /// 给 2FA 引擎使用的默认登录 / 下载代理池（支持单条或多行轮换，兼容历史单行配置）
     pub worker_proxy_url: String,
+    /// 登录入口模式：`direct_oauth`（直连 auth.openai.com/oauth/authorize，跳过 chatgpt.com）或 `web_legacy`（经典 chatgpt.com Web）
+    #[serde(default = "default_login_flow_mode")]
+    pub login_flow_mode: String,
+    /// 强制 curl_cffi 走 IPv4（CURL_CFFI_IP_FAMILY=4），避免部分 SOCKS5 / 双栈代理 IPv6 握手异常
+    #[serde(default = "default_force_ipv4")]
+    pub force_ipv4: bool,
     /// 新号上号后自动加入的 CPR 分组 ID 列表
     pub target_group_ids: Vec<String>,
     /// 新号上号时自动轮询分配的 CPR 出口代理 ID 列表
@@ -56,6 +101,8 @@ impl Default for PoolSettings {
             worker_url: String::new(),
             worker_token: String::new(),
             worker_proxy_url: String::new(),
+            login_flow_mode: default_login_flow_mode(),
+            force_ipv4: default_force_ipv4(),
             target_group_ids: Vec::new(),
             default_proxy_ids: Vec::new(),
             default_weight: 100,
@@ -75,7 +122,17 @@ impl PoolSettings {
     pub fn normalize(mut self) -> Self {
         self.worker_url = self.worker_url.trim().to_owned();
         self.worker_token = self.worker_token.trim().to_owned();
-        self.worker_proxy_url = self.worker_proxy_url.trim().to_owned();
+        self.worker_proxy_url = self
+            .worker_proxy_url
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.login_flow_mode = match self.login_flow_mode.trim() {
+            LOGIN_FLOW_WEB_LEGACY => LOGIN_FLOW_WEB_LEGACY.to_owned(),
+            _ => LOGIN_FLOW_DIRECT_OAUTH.to_owned(),
+        };
         self.target_group_ids.retain(|s| !s.trim().is_empty());
         self.default_proxy_ids.retain(|s| !s.trim().is_empty());
         self.default_weight = self.default_weight.clamp(1, 100);

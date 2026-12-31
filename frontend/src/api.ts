@@ -1,4 +1,4 @@
-import type { BootstrapData, BuiltinRuntimeStatus, ManualStartResult, PoolSettings } from './types'
+import type { BootstrapData, BuiltinRuntimeStatus, ManualStartResult, PoolSettings, ProxyPreflightItem } from './types'
 
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
@@ -42,6 +42,8 @@ export const api = {
     request<{ ok: boolean; builtinRuntime: BuiltinRuntimeStatus }>('POST', 'api/runtime/prepare', {}),
   testWorker: (workerUrl: string, workerToken: string, workerProxyUrl?: string) =>
     request<{ ok: boolean; url?: string; status?: number; mode?: string; builtinRuntime?: BuiltinRuntimeStatus; detail?: Record<string, unknown> }>('POST', 'api/worker/test', { workerUrl, workerToken, workerProxyUrl }),
+  preflightProxies: (payload: { workerProxyUrl: string; defaultProxyIds?: string[]; loginFlowMode: string; forceIpv4: boolean }) =>
+    request<{ ok: boolean; loginFlowMode: string; forceIpv4: boolean; items: ProxyPreflightItem[] }>('POST', 'api/proxies/preflight', payload),
   importPool: (payload: { text: string; outboundProxyId?: string }) =>
     request<{ ok: boolean; added: number; updated: number; errors: string[] }>('POST', 'api/pool/import', payload),
   updateEntry: (payload: Record<string, unknown>) =>

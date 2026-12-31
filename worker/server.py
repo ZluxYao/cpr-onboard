@@ -102,6 +102,8 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
     password = str(payload.get("password") or "")
     totp_secret = str(payload.get("totpSecret") or "").strip()
     proxy_url = str(payload.get("proxyUrl") or "").strip()
+    login_flow = str(payload.get("loginFlowMode") or "direct_oauth").strip() or "direct_oauth"
+    force_ipv4 = bool(payload.get("forceIpv4", True))
     with tempfile.TemporaryDirectory(prefix="cpr-onboard-worker-") as tmp_dir:
         tmp = Path(tmp_dir)
         out_path = tmp / "oauth.json"
@@ -110,6 +112,74 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
             script = prepare_codex_runtime(tosub2_root, tmp)
         except Exception as exc:
             return {"ok": False, "needsHuman": False, "error": f"准备 toSub2 运行环境失败：{exc}"}
+        # Patch tls_transport.py for CURL_CFFI_IP_FAMILY=4 when enabled
+        tls_py = script.parent / "tls_transport.py"
+        if force_ipv4 and tls_py.is_file():
+            try:
+                tls_src = tls_py.read_text(encoding="utf-8")
+                if "_cpr_curl_options" not in tls_src and "from urllib.parse import urljoin, urlparse" in tls_src:
+                    tls_src = tls_src.replace(
+                        "from urllib.parse import urljoin, urlparse",
+                        "from urllib.parse import urljoin, urlparse\n"
+                        "import os as _cpr_os\n"
+                        "def _cpr_curl_options(proxy_url=None):\n"
+                        "    fam = str(_cpr_os.environ.get('CURL_CFFI_IP_FAMILY', '')).strip()\n"
+                        "    if fam not in ('4', '6'): return None\n"
+                        "    if fam == '4' and proxy_url and ':' in (urlparse(str(proxy_url)).hostname or ''): return None\n"
+                        "    try:\n"
+                        "        from curl_cffi import CurlOpt as _co\n"
+                        "        opt = _co.IPRESOLVE\n"
+                        "    except Exception:\n"
+                        "        opt = 113\n"
+                        "    return {opt: 1 if fam == '4' else 2}\n",
+                        1,
+                    )
+                    tls_src = tls_src.replace(
+                        "                self.session = requests.Session(**session_options)",
+                        "                _cpr_opts = _cpr_curl_options(self.proxy)\n"
+                        "                if _cpr_opts: session_options['curl_options'] = _cpr_opts\n"
+                        "                self.session = requests.Session(**session_options)",
+                        1,
+                    )
+                    tls_py.write_text(tls_src, encoding="utf-8")
+            except Exception:
+                pass
+        # Optional direct_oauth patch when companion direct_oauth_patch.mjs is present next to repo
+        direct_src = Path(__file__).resolve().parent.parent / "backend" / "src" / "direct_oauth_patch.mjs"
+        if login_flow == "direct_oauth" and direct_src.is_file():
+            try:
+                shutil.copy2(direct_src, script.parent / "cpr_direct_oauth.mjs")
+                s_txt = script.read_text(encoding="utf-8")
+                imp_m = 'import {resolveCodexLoginPage} from "./openai_codex_login.mjs";'
+                prep_m = '    await transport.prepareProxy(proxyTemplate, `${chatgptBase}/`);'
+                loop_m = '      if (!email) throw new Error("Email is required");\n\n      console.log("[1/5] Start ChatGPT web login");'
+                if imp_m in s_txt and prep_m in s_txt and loop_m in s_txt:
+                    s_txt = s_txt.replace(imp_m, imp_m + '\nimport {runDirectCodexOauth} from "./cpr_direct_oauth.mjs";', 1)
+                    s_txt = s_txt.replace(prep_m, '    await transport.configure(proxyTemplate || null, { force: true });', 1)
+                    s_txt = s_txt.replace(
+                        loop_m,
+                        '      if (!email) throw new Error("Email is required");\n'
+                        '      if (!args.webOnly) {\n'
+                        '        codex = await runDirectCodexOauth(client, {\n'
+                        '          authBase, email, rl,\n'
+                        '          password: process.env.CHATGPT_LOGIN_PASSWORD || "",\n'
+                        '          totpSecret: process.env.CHATGPT_TOTP_SECRET || "",\n'
+                        '          codexClientId: codexOptions.codexClientId,\n'
+                        '          codexRedirectUri: codexOptions.codexRedirectUri,\n'
+                        '        }, {\n'
+                        '          protocolDiagnostic, createSentinelHeaders, authJsonStep, getContinueUrl,\n'
+                        '          verifyPassword, completeTotpMfaIfNeeded, completeAccountProfileIfNeeded,\n'
+                        '          isPasswordLoginPage, isEmailVerificationPage, isAuthLoginPage, isLocalCallback,\n'
+                        '          isPhoneBindingRequired, extractFirstSessionId, observeProtocolResponse, assertOk,\n'
+                        '        });\n'
+                        '        break;\n'
+                        '      }\n\n'
+                        '      console.log("[1/5] Start ChatGPT web login");',
+                        1,
+                    )
+                    script.write_text(s_txt, encoding="utf-8")
+            except Exception:
+                pass
         cmd = [
             node_bin,
             str(script),
@@ -130,6 +200,11 @@ def _run_reauth_runtime(runtime_dir: str, payload: dict[str, Any], timeout: int)
         env["NODE_EXECUTABLE"] = node_bin
         env["CHATGPT_LOGIN_PASSWORD"] = password
         env["CHATGPT_PROXY_MAX_ATTEMPTS"] = "1"
+        env["CPR_ONBOARD_LOGIN_FLOW"] = login_flow
+        if force_ipv4:
+            env["CURL_CFFI_IP_FAMILY"] = "4"
+        else:
+            env.pop("CURL_CFFI_IP_FAMILY", None)
         if totp_secret:
             env["CHATGPT_TOTP_SECRET"] = totp_secret
         else:

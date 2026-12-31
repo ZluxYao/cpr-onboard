@@ -6,19 +6,28 @@ use crate::{
         import_oauth_tokens, list_openai_accounts, list_proxies, now_ms, now_secs,
         set_account_enabled, start_oauth,
     },
-    runtime::BuiltinRuntimeManager,
+    host_proxy_bridge::HostProxyBridge,
+    runtime::{BuiltinRuntimeManager, LoginRunOptions},
     store::{
-        CredentialEntry, EntryStatus, PoolSettings, PoolSnapshot, append_log, load_pool,
-        load_settings, save_pool,
+        CredentialEntry, EntryStatus, LOGIN_FLOW_WEB_LEGACY, PoolSettings, PoolSnapshot,
+        append_log, load_pool, load_settings, normalize_proxy_url, parse_login_proxy_pool,
+        save_pool,
     },
     totp::generate_totp,
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 const ONE_HOUR_MS: u64 = 60 * 60 * 1000;
 const MAX_AUTO_ACTIONS_PER_TICK: usize = 2;
+const MAX_PROXY_FAILOVER_ATTEMPTS: usize = 3;
 
 /// 判定 CPR 中的 OpenAI 账号是否处于 401 / 凭据失效需要自动重新登录的状态。
 /// 明确排除限流（rate_limited）、额度暂停/耗尽（quota_paused / quota_exhausted）。
@@ -144,22 +153,27 @@ pub fn pick_outbound_proxy(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolvedLoginProxy {
+pub enum LoginRouteKind {
     ExplicitUrl(String),
-    CprPublicEndpoint { name: String, url: String },
-    CprProxyNeedsAuth { name: String },
+    CprPublicEndpoint(String),
+    CprHostProxy { proxy_id: String, name: String },
     Direct,
 }
 
-/// 将 `socks5://` 归一为 `socks5h://`（与 CPR 自身策略一致，避免服务器本地 DNS 污染）
-pub fn normalize_login_proxy_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("socks5://") {
-        format!("socks5h://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("SOCKS5://") {
-        format!("socks5h://{rest}")
-    } else {
-        trimmed.to_owned()
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginProxyCandidate {
+    pub route: LoginRouteKind,
+    pub route_label: String,
+}
+
+impl LoginProxyCandidate {
+    pub fn explicit_or_public_url(&self) -> Option<&str> {
+        match &self.route {
+            LoginRouteKind::ExplicitUrl(u) | LoginRouteKind::CprPublicEndpoint(u) => {
+                Some(u.as_str())
+            }
+            LoginRouteKind::CprHostProxy { .. } | LoginRouteKind::Direct => None,
+        }
     }
 }
 
@@ -173,49 +187,150 @@ pub fn mask_proxy_for_display(raw: &str) -> String {
     "<已配置代理>".to_owned()
 }
 
-/// 决定传给 2FA 引擎的登录代理：单号指定 > 设置默认登录代理 > 无鉴权 CPR 代理 endpoint；
-/// 若所选 CPR 代理带账密鉴权且未填登录代理 URL，则显式返回 `CprProxyNeedsAuth`，绝不静默回退到服务器直连。
-pub fn resolve_worker_proxy(
+/// 按轮询游标将代理列表旋转，使连续上号均匀分散到代理池各条出口
+fn build_rotated_candidates(
+    urls: Vec<String>,
+    prefix: &str,
+    cursor: &AtomicUsize,
+) -> Vec<LoginProxyCandidate> {
+    let total = urls.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let start = if total > 1 {
+        cursor.fetch_add(1, Ordering::Relaxed) % total
+    } else {
+        0
+    };
+    (0..total)
+        .map(|offset| {
+            let idx = (start + offset) % total;
+            let url = urls[idx].clone();
+            let masked = mask_proxy_for_display(&url);
+            let route_label = if total > 1 {
+                format!("{prefix} {masked} ({}/{total})", idx + 1)
+            } else {
+                format!("代理 {masked}")
+            };
+            LoginProxyCandidate {
+                route: LoginRouteKind::ExplicitUrl(url),
+                route_label,
+            }
+        })
+        .collect()
+}
+
+/// 决定传给 2FA 引擎的登录代理列表：
+/// 1) 单号登录代理（支持多行）> 2) 设置代理池（多行轮询）
+/// 3) 所选 CPR 代理：无鉴权直接复用 endpoint（curl_cffi）；带账密鉴权自动走 CPR 官方 `host.http.proxy` 宿主通道（免填密码！）
+/// 4) 未选代理时服务器直连。
+pub fn resolve_login_proxy_candidates(
     entry: &CredentialEntry,
     settings: &PoolSettings,
     chosen_proxy_id: Option<&str>,
     proxies: &[CprProxy],
-) -> ResolvedLoginProxy {
-    if let Some(u) = entry
-        .worker_proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ResolvedLoginProxy::ExplicitUrl(normalize_login_proxy_url(u));
+    proxy_cursor: &AtomicUsize,
+) -> Vec<LoginProxyCandidate> {
+    if let Some(raw) = entry.worker_proxy_url.as_deref() {
+        let entry_pool = parse_login_proxy_pool(raw);
+        if !entry_pool.is_empty() {
+            return build_rotated_candidates(entry_pool, "单号代理池", proxy_cursor);
+        }
     }
-    if !settings.worker_proxy_url.trim().is_empty() {
-        return ResolvedLoginProxy::ExplicitUrl(normalize_login_proxy_url(
-            &settings.worker_proxy_url,
-        ));
+    let settings_pool = parse_login_proxy_pool(&settings.worker_proxy_url);
+    if !settings_pool.is_empty() {
+        return build_rotated_candidates(settings_pool, "代理池", proxy_cursor);
     }
     if let Some(pid) = chosen_proxy_id
         && let Some(p) = proxies.iter().find(|p| p.id == pid && p.enabled)
     {
         if p.has_authentication {
-            return ResolvedLoginProxy::CprProxyNeedsAuth {
-                name: p.name.clone(),
+            let ep = if p.endpoint.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", mask_proxy_for_display(&p.endpoint))
             };
+            return vec![LoginProxyCandidate {
+                route: LoginRouteKind::CprHostProxy {
+                    proxy_id: p.id.clone(),
+                    name: p.name.clone(),
+                },
+                route_label: format!("CPR 代理「{}」(宿主通道{ep})", p.name),
+            }];
         }
         if !p.endpoint.trim().is_empty() {
-            return ResolvedLoginProxy::CprPublicEndpoint {
-                name: p.name.clone(),
-                url: normalize_login_proxy_url(&p.endpoint),
-            };
+            let url = normalize_proxy_url(&p.endpoint);
+            let label = format!("CPR 代理 {} ({})", p.name, mask_proxy_for_display(&url));
+            return vec![LoginProxyCandidate {
+                route: LoginRouteKind::CprPublicEndpoint(url),
+                route_label: label,
+            }];
         }
     }
-    ResolvedLoginProxy::Direct
+    vec![LoginProxyCandidate {
+        route: LoginRouteKind::Direct,
+        route_label: "服务器直连".to_owned(),
+    }]
+}
+
+/// 仅对纯网络/代理传输异常允许自动切换代理池下一条；
+/// 任何风控/人机校验（security_check/CAPTCHA/Turnstile）、密码错误、2FA 错误或账号封禁均立刻停止，绝不绕过人机校验。
+pub fn is_proxy_transport_failure(msg: &str, needs_human: bool) -> bool {
+    if needs_human {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    for stop_kw in [
+        "security_check",
+        "proxy_risk_control",
+        "captcha",
+        "turnstile",
+        "arkose",
+        "challenge",
+        "password_rejected",
+        "totp_rejected",
+        "mfa_required",
+        "email_otp_required",
+        "phone_verification_required",
+        "account_deactivated",
+        "account_deleted",
+        "account_retired",
+    ] {
+        if lower.contains(stop_kw) {
+            return false;
+        }
+    }
+    [
+        "transport_error",
+        "proxy_connection_retry",
+        "网络或代理连接失败",
+        "登录请求超时",
+        "登录超时",
+        "timed out",
+        "timeout",
+        "econnrefused",
+        "econnreset",
+        "enotfound",
+        "etimedout",
+        "wrong_version_number",
+        "could not connect",
+        "failed to connect",
+        "connection refused",
+        "connection reset",
+        "proxyconnect",
+        "socks",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// 执行单条凭据的一键上号或 401 原地重登（默认使用内置托管 2FA 引擎；若配置了外部 Worker 地址则优先走外部 Worker）
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_entry_via_worker(
     host: &HostClient,
     runtime: &Arc<BuiltinRuntimeManager>,
+    proxy_cursor: &AtomicUsize,
     entry: &mut CredentialEntry,
     settings: &PoolSettings,
     accounts: &[CprAccount],
@@ -251,86 +366,154 @@ pub async fn execute_entry_via_worker(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| entry.email.clone());
 
-    let resolved_proxy = resolve_worker_proxy(entry, settings, chosen_proxy_id.as_deref(), proxies);
-    let (worker_proxy, route_label) = match resolved_proxy {
-        ResolvedLoginProxy::ExplicitUrl(url) => {
-            let label = format!("代理 {}", mask_proxy_for_display(&url));
-            (Some(url), label)
-        }
-        ResolvedLoginProxy::CprPublicEndpoint { name, url } => {
-            let label = format!("CPR 代理 {name} ({})", mask_proxy_for_display(&url));
-            (Some(url), label)
-        }
-        ResolvedLoginProxy::CprProxyNeedsAuth { name } => {
-            let msg = format!(
-                "已选 CPR 代理「{name}」带有账密鉴权，CPR 接口不会向插件暴露代理密码，无法在登录阶段自动复用。请点「设置 → 默认登录 / 下载代理 URL」（或本行「编辑 → 单号登录代理 URL」）填入完整代理地址（如 http://user:pass@ip:port 或 socks5h://...），保存后再点一键上号。"
-            );
-            entry.last_error = Some(msg.clone());
-            entry.updated_at_ms = now_ms();
-            append_log(
-                host,
-                now_ms(),
-                trigger_kind,
-                &entry.email,
-                entry.cpr_account_id.clone(),
-                false,
-                &msg,
-            )
-            .await;
-            return Err(fault(msg));
-        }
-        ResolvedLoginProxy::Direct => (None, "服务器直连".to_owned()),
-    };
-    let use_external = !settings.worker_url.trim().is_empty();
+    let candidates = resolve_login_proxy_candidates(
+        entry,
+        settings,
+        chosen_proxy_id.as_deref(),
+        proxies,
+        proxy_cursor,
+    );
 
-    let (started_flow_id, outcome) = if use_external {
-        let started = start_oauth(host, &acct_name, chosen_proxy_id.as_deref(), reauth_id).await?;
-        let totp_code = if entry.totp_secret.is_empty() {
-            None
-        } else {
-            generate_totp(&entry.totp_secret, now_secs()).map(|(c, _)| c)
-        };
-        entry.last_action_at_ms = Some(ts);
-        entry.updated_at_ms = ts;
-        let out = call_worker_login(
-            host,
-            &settings.worker_url,
-            &settings.worker_token,
-            json!({
-                "authorizeUrl": started.authorization_url,
-                "email": entry.email,
-                "accountName": acct_name,
-                "password": entry.password,
-                "totpSecret": entry.totp_secret,
-                "totpCode": totp_code,
-                "proxyUrl": worker_proxy,
-                "mode": if is_relogin { "relogin" } else { "onboard" },
-            }),
-        )
-        .await;
-        (Some(started.flow_id), out)
+    let use_external = !settings.worker_url.trim().is_empty();
+    let flow_label = if settings.login_flow_mode == LOGIN_FLOW_WEB_LEGACY {
+        "Web 流程"
     } else {
-        // 默认内置托管无浏览器 2FA 引擎：未就绪时不计入账号失败次数
-        if runtime.status().state != "ready" {
-            runtime.ensure_background(worker_proxy.clone(), false);
-            let st = runtime.status();
-            return Err(fault(format!(
-                "内置 2FA 引擎准备中（{}），请稍候顶部变为「引擎就绪」后再点一键上号",
-                st.message
-            )));
-        }
+        "直连 OAuth"
+    };
+
+    if !use_external && runtime.status().state != "ready" {
+        let first_proxy = candidates
+            .first()
+            .and_then(|c| c.explicit_or_public_url())
+            .map(str::to_owned);
+        runtime.ensure_background(first_proxy, false);
+        let st = runtime.status();
+        return Err(fault(format!(
+            "内置 2FA 引擎准备中（{}），请稍候顶部变为「引擎就绪」后再点一键上号",
+            st.message
+        )));
+    }
+
+    let started = if use_external {
+        Some(start_oauth(host, &acct_name, chosen_proxy_id.as_deref(), reauth_id).await?)
+    } else {
+        None
+    };
+
+    let max_tries = candidates.len().clamp(1, MAX_PROXY_FAILOVER_ATTEMPTS);
+    let mut final_route = String::new();
+    let mut used_host_proxy_name: Option<String> = None;
+    let mut final_outcome: Option<Result<crate::host::WorkerLoginOutcome, PluginFault>> = None;
+    let mut tried_count = 0usize;
+
+    for candidate in candidates.iter().take(max_tries) {
+        tried_count += 1;
+        let is_host_proxy = matches!(candidate.route, LoginRouteKind::CprHostProxy { .. });
+        let ipv4_suffix = if settings.force_ipv4 && !is_host_proxy {
+            " · IPv4"
+        } else {
+            ""
+        };
+        final_route = format!("{}{} · {flow_label}", candidate.route_label, ipv4_suffix);
         entry.last_action_at_ms = Some(ts);
         entry.updated_at_ms = ts;
-        let out = runtime
-            .run_login(
-                &entry.email,
-                &acct_name,
-                &entry.password,
-                &entry.totp_secret,
-                worker_proxy.as_deref(),
-            )
-            .await;
-        (None, out)
+
+        let out = if let Some(ref oauth_start) = started {
+            if let LoginRouteKind::CprHostProxy { ref name, .. } = candidate.route {
+                Err(fault(format!(
+                    "外部 Worker 模式无法直接调用 CPR 宿主通道复用带鉴权代理「{name}」；请清空外部 Worker URL 改用内置引擎（自动免填账密），或在「设置 → 登录代理池」填入该代理完整地址。"
+                )))
+            } else {
+                let totp_code = if entry.totp_secret.is_empty() {
+                    None
+                } else {
+                    generate_totp(&entry.totp_secret, now_secs()).map(|(c, _)| c)
+                };
+                call_worker_login(
+                    host,
+                    &settings.worker_url,
+                    &settings.worker_token,
+                    json!({
+                        "authorizeUrl": oauth_start.authorization_url,
+                        "email": entry.email,
+                        "accountName": acct_name,
+                        "password": entry.password,
+                        "totpSecret": entry.totp_secret,
+                        "totpCode": totp_code,
+                        "proxyUrl": candidate.explicit_or_public_url(),
+                        "loginFlowMode": settings.login_flow_mode,
+                        "forceIpv4": settings.force_ipv4,
+                        "mode": if is_relogin { "relogin" } else { "onboard" },
+                    }),
+                )
+                .await
+            }
+        } else if let LoginRouteKind::CprHostProxy {
+            ref proxy_id,
+            ref name,
+        } = candidate.route
+        {
+            used_host_proxy_name = Some(name.clone());
+            match HostProxyBridge::start(host.clone(), proxy_id.clone()).await {
+                Ok(bridge) => {
+                    let run_opts = LoginRunOptions {
+                        login_flow_mode: &settings.login_flow_mode,
+                        force_ipv4: settings.force_ipv4,
+                        host_bridge: Some((bridge.port(), bridge.token())),
+                    };
+                    let res = runtime
+                        .run_login(
+                            &entry.email,
+                            &acct_name,
+                            &entry.password,
+                            &entry.totp_secret,
+                            None,
+                            run_opts,
+                        )
+                        .await;
+                    drop(bridge);
+                    res
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            used_host_proxy_name = None;
+            let run_opts = LoginRunOptions {
+                login_flow_mode: &settings.login_flow_mode,
+                force_ipv4: settings.force_ipv4,
+                host_bridge: None,
+            };
+            runtime
+                .run_login(
+                    &entry.email,
+                    &acct_name,
+                    &entry.password,
+                    &entry.totp_secret,
+                    candidate.explicit_or_public_url(),
+                    run_opts,
+                )
+                .await
+        };
+
+        let should_failover = match &out {
+            Ok(res) if res.callback_url.is_some() || res.tokens.is_some() => false,
+            Ok(res) => {
+                tried_count < max_tries && is_proxy_transport_failure(&res.message, res.needs_human)
+            }
+            Err(err) => tried_count < max_tries && is_proxy_transport_failure(&err.message, false),
+        };
+        final_outcome = Some(out);
+        if !should_failover {
+            break;
+        }
+    }
+
+    let started_flow_id = started.map(|s| s.flow_id);
+    let outcome = final_outcome.expect("candidates is non-empty");
+    let route_label = if tried_count > 1 {
+        format!("{final_route}，已故障切换 {tried_count} 条代理")
+    } else {
+        final_route
     };
 
     match outcome {
@@ -437,7 +620,17 @@ pub async fn execute_entry_via_worker(
             }))
         }
         Ok(res) => {
-            let full_msg = format!("{} [登录出口：{route_label}]", res.message);
+            let host_tls_hint = if res.needs_human
+                && res.message.contains("security_check")
+                && let Some(ref pname) = used_host_proxy_name
+            {
+                format!(
+                    "（已自动走 CPR 代理「{pname}」宿主通道，但宿主通道不含 Chrome TLS 指纹；若需启用 curl_cffi Chrome 指纹，可在「设置 → 登录代理池」填入该代理完整地址，或点「手工授权」）"
+                )
+            } else {
+                String::new()
+            };
+            let full_msg = format!("{}{host_tls_hint} [登录出口：{route_label}]", res.message);
             entry.last_error = Some(full_msg.clone());
             if res.needs_human {
                 entry.status = EntryStatus::NeedsHuman;
@@ -490,6 +683,7 @@ pub async fn execute_entry_via_worker(
 pub async fn run_reconcile_tick(
     host: &HostClient,
     runtime: &Arc<BuiltinRuntimeManager>,
+    proxy_cursor: &AtomicUsize,
     state_lock: &tokio::sync::Mutex<()>,
     in_flight: &tokio::sync::Mutex<std::collections::BTreeSet<String>>,
 ) -> Result<Value, PluginFault> {
@@ -539,8 +733,9 @@ pub async fn run_reconcile_tick(
 
     let use_external = !settings.worker_url.trim().is_empty();
     if !use_external {
-        let proxy_opt = (!settings.worker_proxy_url.trim().is_empty())
-            .then(|| settings.worker_proxy_url.trim().to_owned());
+        let proxy_opt = parse_login_proxy_pool(&settings.worker_proxy_url)
+            .into_iter()
+            .next();
         runtime.ensure_background(proxy_opt, false);
     }
     let engine_ready = use_external || runtime.status().state == "ready";
@@ -577,6 +772,7 @@ pub async fn run_reconcile_tick(
             let res = execute_entry_via_worker(
                 host,
                 runtime,
+                proxy_cursor,
                 &mut working,
                 &settings,
                 &accounts,
@@ -652,6 +848,7 @@ pub async fn run_reconcile_tick(
                 let res = execute_entry_via_worker(
                     host,
                     runtime,
+                    proxy_cursor,
                     &mut working,
                     &settings,
                     &accounts,
@@ -776,11 +973,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_worker_proxy_never_silently_drops_auth_proxy_and_masks_secrets() {
+    fn resolve_login_proxy_candidates_uses_host_proxy_for_auth_rotates_pool_and_limits_failover() {
         let proxies = vec![
             CprProxy {
                 id: "px_auth".into(),
-                name: "Imported proxy 5fb68cdd".into(),
+                name: "代理-001".into(),
                 endpoint: "http://1.2.3.4:8080".into(),
                 enabled: true,
                 has_authentication: true,
@@ -797,29 +994,74 @@ mod tests {
                 account_count: 0,
             },
         ];
+        let cursor = AtomicUsize::new(0);
         let entry = CredentialEntry::default();
         let mut settings = PoolSettings::default();
+        // Authenticated CPR proxy automatically routes via CPR official host.http.proxy (zero password re-entry)
+        let host_plan =
+            resolve_login_proxy_candidates(&entry, &settings, Some("px_auth"), &proxies, &cursor);
+        assert_eq!(host_plan.len(), 1);
         assert_eq!(
-            resolve_worker_proxy(&entry, &settings, Some("px_auth"), &proxies),
-            ResolvedLoginProxy::CprProxyNeedsAuth {
-                name: "Imported proxy 5fb68cdd".into()
+            host_plan[0].route,
+            LoginRouteKind::CprHostProxy {
+                proxy_id: "px_auth".into(),
+                name: "代理-001".into(),
             }
         );
+        assert!(host_plan[0].route_label.contains("宿主通道"));
+
+        let open_plan =
+            resolve_login_proxy_candidates(&entry, &settings, Some("px_open"), &proxies, &cursor);
+        assert_eq!(open_plan.len(), 1);
         assert_eq!(
-            resolve_worker_proxy(&entry, &settings, Some("px_open"), &proxies),
-            ResolvedLoginProxy::CprPublicEndpoint {
-                name: "Open Socks".into(),
-                url: "socks5h://5.6.7.8:1080".into(),
-            }
+            open_plan[0].explicit_or_public_url(),
+            Some("socks5h://5.6.7.8:1080")
         );
-        settings.worker_proxy_url = "socks5://alice:secret@9.9.9.9:1080".into();
-        let resolved = resolve_worker_proxy(&entry, &settings, Some("px_auth"), &proxies);
+
+        // Multi-line pool overrides CPR host channel, rotates starting proxy, and normalizes socks5:// -> socks5h://
+        settings.worker_proxy_url =
+            "# residential pool\nsocks5://alice:secret@9.9.9.9:1080\nhttp://bob:pw@8.8.8.8:8080\n"
+                .into();
+        let plan1 =
+            resolve_login_proxy_candidates(&entry, &settings, Some("px_auth"), &proxies, &cursor);
+        let plan2 =
+            resolve_login_proxy_candidates(&entry, &settings, Some("px_auth"), &proxies, &cursor);
+        assert_eq!(plan1.len(), 2);
         assert_eq!(
-            resolved,
-            ResolvedLoginProxy::ExplicitUrl("socks5h://alice:secret@9.9.9.9:1080".into())
+            plan1[0].explicit_or_public_url(),
+            Some("socks5h://alice:secret@9.9.9.9:1080")
         );
+        assert_eq!(
+            plan2[0].explicit_or_public_url(),
+            Some("http://bob:pw@8.8.8.8:8080")
+        );
+        assert!(
+            !plan1[0].route_label.contains("alice") && !plan1[0].route_label.contains("secret")
+        );
+
+        // Failover applies ONLY to transport errors, never to Cloudflare/Turnstile/security_check or wrong password
+        assert!(is_proxy_transport_failure(
+            "PROXY_CONNECTION_RETRY: TLS WRONG_VERSION_NUMBER",
+            false
+        ));
+        assert!(is_proxy_transport_failure(
+            "网络或代理连接失败（阶段：oauth_authorize，原因：transport_error）",
+            false
+        ));
+        assert!(!is_proxy_transport_failure(
+            "触发 OpenAI / Cloudflare 风控校验（原因：security_check）",
+            true
+        ));
+        assert!(!is_proxy_transport_failure(
+            "PROXY_RISK_CONTROL: GET https://auth.openai.com/oauth/authorize returned HTTP 403",
+            false
+        ));
+        assert!(!is_proxy_transport_failure(
+            "密码被 OpenAI 拒绝（password_rejected）",
+            false
+        ));
+
         let masked = mask_proxy_for_display("socks5h://alice:secret@9.9.9.9:1080");
         assert_eq!(masked, "socks5h://9.9.9.9:1080");
-        assert!(!masked.contains("alice") && !masked.contains("secret"));
     }
 }

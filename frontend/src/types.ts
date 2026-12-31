@@ -22,10 +22,14 @@ declare global {
 
 export type EntryStatus = 'standby' | 'online' | 'relogin_needed' | 'needs_human' | 'disabled'
 
+export type LoginFlowMode = 'direct_oauth' | 'web_legacy'
+
 export interface PoolSettings {
   workerUrl: string
   workerToken: string
   workerProxyUrl: string
+  loginFlowMode: LoginFlowMode
+  forceIpv4: boolean
   targetGroupIds: string[]
   defaultProxyIds: string[]
   defaultWeight: number
@@ -133,6 +137,18 @@ export interface BootstrapData {
   groups: CprGroup[]
   proxies: CprProxy[]
   logs: ActivityEvent[]
+}
+
+export interface ProxyPreflightItem {
+  proxyDisplay: string
+  isDirect: boolean
+  ok: boolean
+  blocked: boolean
+  status?: number | null
+  latencyMs: number
+  landedPath?: string | null
+  message: string
+  usedCurlCffi: boolean
 }
 
 export interface ManualStartResult {

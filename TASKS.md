@@ -12,8 +12,9 @@
 - [x] `v0.1.2`：内置托管无浏览器 2FA 登录引擎（自动下载、SHA-256 校验、安全解压并自检 `sub2api-reauth` 便携运行包，安装即用免配外部 Worker）
 - [x] `v0.1.3`：全链路深度排查与修复（补传 `TOSUB2_PYTHON`、修正 `CHATGPT_LOGIN_PASSWORD`/`CHATGPT_TOTP_SECRET`/`cwd`、修正 `diag["reason"]` 中文诊断与脱敏、保留 401 重登原账号名与代理、拆分粗锁防止阻塞与批处理超时、修复 503 同步误清与 30s 刷新吞报错、重构 `≤768px` 移动端卡片布局消除裁切）
 - [x] `v0.1.4`：杜绝带鉴权 CPR 代理静默回退到服务器直连（改为显式提示填入登录代理 URL）、自动升级 `socks5://` → `socks5h://`、主表与报错/日志透明展示脱敏后的实际登录出口
+- [x] `v0.1.5`：自动通过 CPR 官方 `host.http.proxy` 宿主通道复用带鉴权 CPR 代理（免重复填密码）、直连 `auth.openai.com/oauth/authorize` 跳过 `chatgpt.com` 首页、多行登录代理池轮换 + 一键预检（`POST api/proxies/preflight`）+ 强制 IPv4 出站（`CURL_CFFI_IP_FAMILY=4`）
 
 ## 待办
 
-- [ ] 推送 `v0.1.4` 并用带账密海外代理实测完整一键上号与 Team 401 自动原地重登闭环
+- [ ] 推送 `v0.1.5` 并在真实 Linux `x86_64` 宿主机实测 CPR 代理免填密码自动复用、「检测 CPR 代理」、直连 `auth.openai.com` 一键上号与 Team 401 自动原地重登闭环
 - [ ] 后续可选：接入本机 `fingerprint-chromium` 作为 `CPR_LOGIN_CMD` 后端，实现本地可见窗口一键上号（自动接管 `127.0.0.1:1455` 回调）
