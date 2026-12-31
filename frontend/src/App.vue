@@ -78,6 +78,24 @@ const editError = ref('')
 const deleteOpen = ref(false)
 const deleteTargets = ref<CredentialItem[]>([])
 
+const DEFAULT_PLAN_CONCURRENCY: Record<string, number> = {
+  team5x: 20,
+  team: 5,
+  pro500: 8,
+  pro200: 4,
+  pro100: 2,
+  plus: 1,
+}
+
+const PLAN_CONCURRENCY_TIERS = [
+  { key: 'team5x', label: 'Team 5x' },
+  { key: 'team', label: 'Team 1x' },
+  { key: 'pro500', label: 'Pro 500' },
+  { key: 'pro200', label: 'Pro 200' },
+  { key: 'pro100', label: 'Pro 100' },
+  { key: 'plus', label: 'Plus' },
+] as const
+
 // Settings modal
 const settingsOpen = ref(false)
 const settingsDraft = ref<PoolSettings>({
@@ -90,6 +108,10 @@ const settingsDraft = ref<PoolSettings>({
   defaultProxyIds: [],
   defaultWeight: 100,
   defaultConcurrency: null,
+  autoRenameOnOnboard: true,
+  nameTemplate: '{状态码}-{档位码}-{套餐}-{邮箱}',
+  autoConcurrencyByPlan: true,
+  planConcurrency: { ...DEFAULT_PLAN_CONCURRENCY },
   autoRelogin401: true,
   reloginCooldownMinutes: 30,
   maxConsecutiveFailures: 3,
@@ -100,13 +122,34 @@ const settingsDraft = ref<PoolSettings>({
 })
 const settingsWeightInput = ref('100')
 const settingsConcInput = ref('')
+const settingsPlanConcInputs = ref<Record<string, string>>({
+  team5x: '20',
+  team: '5',
+  pro500: '8',
+  pro200: '4',
+  pro100: '2',
+  plus: '1',
+})
 const settingsCooldownInput = ref('30')
 const settingsMaxFailInput = ref('3')
 const settingsMinOnlineInput = ref('0')
 const settingsMaxHourInput = ref('5')
 const settingsError = ref('')
 const workerTestMsg = ref('')
+const profileApplyMsg = ref('')
 const preflightItems = ref<ProxyPreflightItem[]>([])
+
+const nameTemplatePreview = computed(() => {
+  const tpl = (settingsDraft.value.nameTemplate || '').trim() || '{状态码}-{档位码}-{套餐}-{邮箱}'
+  return tpl
+    .replace(/\{状态码\}/g, '0')
+    .replace(/\{通道码\}/g, '0')
+    .replace(/\{状态\}/g, '正常')
+    .replace(/\{档位码\}/g, '0')
+    .replace(/\{套餐\}/g, 'team5x')
+    .replace(/\{邮箱\}/g, 'demo@icloud.com')
+    .replace(/\{邮箱前缀\}/g, 'demo')
+})
 
 const loginFlowOptions = [
   { value: 'direct_oauth', label: '直连 auth.openai.com OAuth（推荐，跳过 chatgpt.com 首页）' },
@@ -511,6 +554,7 @@ async function confirmDelete() {
 
 function openSettings() {
   const cur = data.value?.settings
+  const planMap = cur?.planConcurrency ? { ...cur.planConcurrency } : { ...DEFAULT_PLAN_CONCURRENCY }
   settingsDraft.value = {
     workerUrl: cur?.workerUrl || '',
     workerToken: cur?.workerToken || '',
@@ -521,6 +565,10 @@ function openSettings() {
     defaultProxyIds: [...(cur?.defaultProxyIds ?? [])],
     defaultWeight: cur?.defaultWeight ?? 100,
     defaultConcurrency: cur?.defaultConcurrency ?? null,
+    autoRenameOnOnboard: cur?.autoRenameOnOnboard ?? true,
+    nameTemplate: cur?.nameTemplate || '{状态码}-{档位码}-{套餐}-{邮箱}',
+    autoConcurrencyByPlan: cur?.autoConcurrencyByPlan ?? true,
+    planConcurrency: planMap,
     autoRelogin401: cur?.autoRelogin401 ?? true,
     reloginCooldownMinutes: cur?.reloginCooldownMinutes ?? 30,
     maxConsecutiveFailures: cur?.maxConsecutiveFailures ?? 3,
@@ -531,12 +579,19 @@ function openSettings() {
   }
   settingsWeightInput.value = String(settingsDraft.value.defaultWeight)
   settingsConcInput.value = settingsDraft.value.defaultConcurrency != null ? String(settingsDraft.value.defaultConcurrency) : ''
+  const tierInputs: Record<string, string> = {}
+  for (const t of PLAN_CONCURRENCY_TIERS) {
+    const v = planMap[t.key]
+    tierInputs[t.key] = v != null && v > 0 ? String(v) : ''
+  }
+  settingsPlanConcInputs.value = tierInputs
   settingsCooldownInput.value = String(settingsDraft.value.reloginCooldownMinutes)
   settingsMaxFailInput.value = String(settingsDraft.value.maxConsecutiveFailures)
   settingsMinOnlineInput.value = String(settingsDraft.value.minOnlineTeams)
   settingsMaxHourInput.value = String(settingsDraft.value.maxReplenishPerHour)
   settingsError.value = ''
   workerTestMsg.value = ''
+  profileApplyMsg.value = ''
   preflightItems.value = []
   settingsOpen.value = true
 }
@@ -617,33 +672,78 @@ async function runWorkerHealthCheck() {
   }
 }
 
-async function submitSettings() {
+function buildValidatedSettings(): PoolSettings | null {
   settingsError.value = ''
   const weight = Number(settingsWeightInput.value.trim())
   if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
     settingsError.value = '默认权重须为 1–100 的整数。'
-    return
+    return null
   }
   const concRaw = settingsConcInput.value.trim()
   const conc = concRaw ? Number(concRaw) : null
   if (conc !== null && (!Number.isInteger(conc) || conc < 1)) {
-    settingsError.value = '默认并发上限须为正整数或留空。'
-    return
+    settingsError.value = '兜底默认并发上限须为正整数或留空。'
+    return null
   }
+  const planConc: Record<string, number> = {}
+  for (const t of PLAN_CONCURRENCY_TIERS) {
+    const raw = (settingsPlanConcInputs.value[t.key] || '').trim()
+    if (!raw) continue
+    const num = Number(raw)
+    if (!Number.isInteger(num) || num < 1) {
+      settingsError.value = `${t.label} 并发上限须为正整数或留空。`
+      return null
+    }
+    planConc[t.key] = num
+  }
+  const tpl = (settingsDraft.value.nameTemplate || '').trim()
+  if (settingsDraft.value.autoRenameOnOnboard && !tpl) {
+    settingsError.value = '开启上号后自动改名时，命名模板不能为空。'
+    return null
+  }
+  return {
+    ...settingsDraft.value,
+    defaultWeight: weight,
+    defaultConcurrency: conc,
+    nameTemplate: tpl || '{状态码}-{档位码}-{套餐}-{邮箱}',
+    planConcurrency: planConc,
+    reloginCooldownMinutes: Math.max(1, Number(settingsCooldownInput.value) || 30),
+    maxConsecutiveFailures: Math.max(1, Number(settingsMaxFailInput.value) || 3),
+    minOnlineTeams: Math.max(0, Number(settingsMinOnlineInput.value) || 0),
+    maxReplenishPerHour: Math.max(1, Number(settingsMaxHourInput.value) || 5),
+  }
+}
+
+async function runApplyProfileToOnline() {
+  profileApplyMsg.value = ''
+  const validated = buildValidatedSettings()
+  if (!validated) return
+  pending.value = 'apply-profile'
+  try {
+    await api.saveSettings(validated)
+    const res = await api.applyProfile(validated)
+    await loadBootstrap(true)
+    if (res.failed > 0) {
+      settingsError.value = `已更新 ${res.updated} 个、跳过 ${res.skipped} 个，失败 ${res.failed} 个：${res.error || '请稍后重试'}`
+    } else {
+      profileApplyMsg.value = `已保存并套用到池内在线号：更新 ${res.updated} 个、无需改动 ${res.skipped} 个。`
+    }
+  } catch (e) {
+    settingsError.value = (e as Error).message
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function submitSettings() {
+  const validated = buildValidatedSettings()
+  if (!validated) return
   pending.value = 'save-settings'
   try {
-    await api.saveSettings({
-      ...settingsDraft.value,
-      defaultWeight: weight,
-      defaultConcurrency: conc,
-      reloginCooldownMinutes: Math.max(1, Number(settingsCooldownInput.value) || 30),
-      maxConsecutiveFailures: Math.max(1, Number(settingsMaxFailInput.value) || 3),
-      minOnlineTeams: Math.max(0, Number(settingsMinOnlineInput.value) || 0),
-      maxReplenishPerHour: Math.max(1, Number(settingsMaxHourInput.value) || 5),
-    })
+    await api.saveSettings(validated)
     settingsOpen.value = false
     await loadBootstrap(true)
-    notice.value = '已保存 Team 上号与 401 自动重登设置。'
+    notice.value = '已保存 Team 上号、自动改名与并发配置。'
   } catch (e) {
     settingsError.value = (e as Error).message
   } finally {
@@ -894,6 +994,7 @@ onUnmounted(() => {
                   <td class="col-email">
                     <div class="acct-main">{{ item.email }}</div>
                     <div class="acct-sub">
+                      <span v-if="item.cprAccount?.name && item.cprAccount.name !== item.email" class="mono">{{ item.cprAccount.name }}</span>
                       <span v-if="item.notes">{{ item.notes }}</span>
                       <span v-if="item.reloginCount > 0" class="tag-chip">已自动重登 {{ item.reloginCount }} 次</span>
                       <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
@@ -905,6 +1006,7 @@ onUnmounted(() => {
                       <span v-if="isEntryRunning(item.id)" class="tag-chip tone-info">登录中…</span>
                       <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="g" class="tag-chip">{{ g }}</span>
                       <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
+                      <span v-if="item.cprAccount?.concurrencyLimit" class="tag-chip">并发 {{ item.cprAccount.concurrencyLimit }}</span>
                     </div>
                     <div v-if="item.lastError" class="err-hint">{{ item.lastError }}</div>
                     <div v-else-if="item.lastSuccessAtMs" class="meta-sub">最近成功：{{ formatTime(item.lastSuccessAtMs) }}</div>
@@ -974,6 +1076,7 @@ onUnmounted(() => {
                 />
                 <div class="mobile-card-title">
                   <div class="acct-main">{{ item.email }}</div>
+                  <div v-if="item.cprAccount?.name && item.cprAccount.name !== item.email" class="meta-sub mono">{{ item.cprAccount.name }}</div>
                   <div v-if="item.notes" class="meta-sub">{{ item.notes }}</div>
                 </div>
               </div>
@@ -982,6 +1085,7 @@ onUnmounted(() => {
                 <span v-if="isEntryRunning(item.id)" class="tag-chip tone-info">登录中…</span>
                 <span v-for="g in (item.cprAccount?.groupNames ?? []).slice(0, 2)" :key="`mg-${g}`" class="tag-chip">{{ g }}</span>
                 <span v-if="item.cprAccount" class="tag-chip">权 {{ item.cprAccount.weight }}</span>
+                <span v-if="item.cprAccount?.concurrencyLimit" class="tag-chip">并发 {{ item.cprAccount.concurrencyLimit }}</span>
                 <span v-if="item.reloginCount > 0" class="tag-chip">已重登 {{ item.reloginCount }} 次</span>
                 <span v-if="!item.hasPassword" class="tag-chip tone-warning">未填密码</span>
               </div>
@@ -1312,7 +1416,38 @@ onUnmounted(() => {
         </div>
 
         <div class="step-box">
-          <div class="step-title"><span>新号上号默认配置</span></div>
+          <div class="step-title">
+            <span>新号上号默认配置（自动改名与并发）</span>
+            <ZButton size="small" :loading="pending === 'apply-profile'" :disabled="!!pending" @click="runApplyProfileToOnline">
+              套用到已在线号
+            </ZButton>
+          </div>
+          <div class="switch-row">
+            <div class="switch-row-text">
+              <b>上号后自动改名（对齐 CPR 哨兵命名）</b>
+              <span>新号上号后自动按识别到的套餐改名（401 原地重登保留原名，不覆盖哨兵状态前缀）。</span>
+            </div>
+            <ZSwitch v-model="settingsDraft.autoRenameOnOnboard" />
+          </div>
+          <div v-if="settingsDraft.autoRenameOnOnboard" class="dlg-field">
+            <label class="dlg-label">命名模板</label>
+            <ZInput v-model="settingsDraft.nameTemplate" placeholder="{状态码}-{档位码}-{套餐}-{邮箱}" />
+            <p class="dlg-help">预览：<code class="mono">{{ nameTemplatePreview }}</code> · 可用变量：<code>{状态码}</code> <code>{档位码}</code> <code>{套餐}</code> <code>{邮箱}</code> <code>{邮箱前缀}</code></p>
+          </div>
+          <div class="switch-row">
+            <div class="switch-row-text">
+              <b>上号后按套餐自动设并发</b>
+              <span>按识别到的套餐自动写入并发上限，留空则回退下方「兜底默认并发上限」。</span>
+            </div>
+            <ZSwitch v-model="settingsDraft.autoConcurrencyByPlan" />
+          </div>
+          <div v-if="settingsDraft.autoConcurrencyByPlan" class="dlg-grid3">
+            <div v-for="t in PLAN_CONCURRENCY_TIERS" :key="t.key" class="dlg-field">
+              <label class="dlg-label">{{ t.label }} 并发</label>
+              <ZInput v-model="settingsPlanConcInputs[t.key]" type="number" min="1" placeholder="跟随默认" />
+            </div>
+          </div>
+          <div v-if="profileApplyMsg" class="notice tone-success"><CheckCircle2 :size="15" /><span>{{ profileApplyMsg }}</span></div>
           <div class="dlg-field">
             <label class="dlg-label">目标分组（点击多选）</label>
             <div class="chip-grid">
@@ -1349,7 +1484,7 @@ onUnmounted(() => {
               <ZInput v-model="settingsWeightInput" type="number" min="1" max="100" />
             </div>
             <div class="dlg-field">
-              <label class="dlg-label">默认并发上限（留空不限）</label>
+              <label class="dlg-label">兜底默认并发上限（留空不限）</label>
               <ZInput v-model="settingsConcInput" type="number" min="1" placeholder="留空表示不限" />
             </div>
           </div>

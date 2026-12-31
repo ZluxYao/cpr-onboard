@@ -34,6 +34,10 @@ export interface PoolSettings {
   defaultProxyIds: string[]
   defaultWeight: number
   defaultConcurrency: number | null
+  autoRenameOnOnboard: boolean
+  nameTemplate: string
+  autoConcurrencyByPlan: boolean
+  planConcurrency: Record<string, number>
   autoRelogin401: boolean
   reloginCooldownMinutes: number
   maxConsecutiveFailures: number
@@ -53,6 +57,7 @@ export interface CprAccount {
   errorMessage?: string | null
   enabled: boolean
   weight: number
+  concurrencyLimit?: number | null
   outboundProxyId?: string | null
   outboundProxyName?: string | null
   outboundProxyEndpoint?: string | null

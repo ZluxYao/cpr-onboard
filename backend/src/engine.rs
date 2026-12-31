@@ -3,10 +3,10 @@
 use crate::{
     host::{
         CprAccount, CprProxy, CreateAccountSettings, call_worker_login, complete_oauth, fault,
-        import_oauth_tokens, list_openai_accounts, list_proxies, now_ms, now_secs,
-        set_account_enabled, start_oauth,
+        get_account_detail, import_oauth_tokens, list_openai_accounts, list_proxies, now_ms,
+        now_secs, patch_account_name_and_concurrency, set_account_enabled, start_oauth,
     },
-    host_proxy_bridge::HostProxyBridge,
+    host_proxy_bridge::{HostProxyBridge, b64_decode},
     runtime::{BuiltinRuntimeManager, LoginRunOptions},
     store::{
         CredentialEntry, EntryStatus, LOGIN_FLOW_WEB_LEGACY, PoolSettings, PoolSnapshot,
@@ -67,6 +67,262 @@ pub fn is_team_plan(plan: Option<&str>) -> bool {
     };
     let norm = raw.trim().to_ascii_lowercase();
     norm.contains("team") || norm.contains("business") || norm.contains("enterprise")
+}
+
+/// 与 CPR 哨兵完全一致的套餐档位归类（Team 5x/1x 优先于个人 Pro/ProLite）
+pub fn normalize_plan_key(plan_type: Option<&str>) -> String {
+    let raw = plan_type.unwrap_or_default().trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return "unknown".into();
+    }
+    let compact: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect();
+    if compact.contains("business") || compact.contains("team") {
+        if compact.contains("prolite")
+            || compact.contains("premium")
+            || compact.contains("5x")
+            || compact.contains("pro")
+        {
+            return "team5x".into();
+        }
+        return "team".into();
+    }
+    if compact.contains("500") || compact.contains("promax") {
+        return "pro500".into();
+    }
+    if compact.contains("200") || compact == "chatgptpro" {
+        return "pro200".into();
+    }
+    if compact.contains("100") || compact.contains("prolite") {
+        return "pro100".into();
+    }
+    if compact.contains("pro") {
+        return "pro".into();
+    }
+    if compact.contains("plus") {
+        return "plus".into();
+    }
+    if compact.contains("enterprise") || compact == "ent26" || compact == "hc" {
+        return "team".into();
+    }
+    if compact == "go" || compact.contains("chatgptgo") {
+        return "go".into();
+    }
+    if compact.contains("free") {
+        return "free".into();
+    }
+    raw
+}
+
+fn plan_tier_code_and_label(plan_key: &str) -> (&'static str, &str) {
+    match plan_key {
+        "team5x" => ("0", "team5x"),
+        "team" => ("0", "team"),
+        "pro500" => ("1", "pro500"),
+        "pro200" => ("2", "pro200"),
+        "pro" => ("2", "pro"),
+        "pro100" => ("3", "pro100"),
+        "plus" => ("4", "plus"),
+        "go" => ("6", "go"),
+        "free" => ("9", "free"),
+        "unknown" => ("8", "unknown"),
+        other => ("8", other),
+    }
+}
+
+/// 按模板渲染新上号（或在线号）名称（对齐 CPR 哨兵命名规范：`{状态码}-{档位码}-{套餐}-{邮箱}`）
+pub fn render_onboard_name(
+    template: &str,
+    state_code: &str,
+    plan_type: Option<&str>,
+    email: &str,
+) -> Option<String> {
+    let tpl = template.trim();
+    if tpl.is_empty() {
+        return None;
+    }
+    let key = normalize_plan_key(plan_type);
+    let (tier_code, tier_label) = plan_tier_code_and_label(&key);
+    let email_full = email.trim();
+    if email_full.is_empty() {
+        return None;
+    }
+    let email_prefix = email_full
+        .split('@')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(email_full);
+    let state_label = match state_code {
+        "1" => "观察",
+        "2" => "降智",
+        _ => "正常",
+    };
+    let rendered = tpl
+        .replace("{状态码}", state_code)
+        .replace("{通道码}", state_code)
+        .replace("{状态}", state_label)
+        .replace("{档位码}", tier_code)
+        .replace("{套餐}", tier_label)
+        .replace("{邮箱}", email_full)
+        .replace("{邮箱前缀}", email_prefix);
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(120).collect())
+}
+
+/// 根据识别到的套餐计算目标并发上限（按套餐表优先，未配置时回退 `default_concurrency`）
+pub fn resolve_onboard_concurrency(
+    settings: &PoolSettings,
+    plan_type: Option<&str>,
+) -> Option<u32> {
+    if settings.auto_concurrency_by_plan {
+        let key = normalize_plan_key(plan_type);
+        let mapped = settings
+            .plan_concurrency
+            .get(&key)
+            .copied()
+            .or_else(|| {
+                if key == "pro" {
+                    settings.plan_concurrency.get("pro200").copied()
+                } else if key == "pro200" {
+                    settings.plan_concurrency.get("pro").copied()
+                } else if key == "team5x" {
+                    settings.plan_concurrency.get("team").copied()
+                } else {
+                    None
+                }
+            })
+            .filter(|&v| v > 0);
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+    settings.default_concurrency.filter(|&v| v > 0)
+}
+
+fn decode_jwt_plan_type(jwt: &str) -> Option<String> {
+    let payload_b64url = jwt.split('.').nth(1)?;
+    let mut std_b64 = payload_b64url.replace('-', "+").replace('_', "/");
+    while !std_b64.len().is_multiple_of(4) {
+        std_b64.push('=');
+    }
+    let bytes = b64_decode(&std_b64).ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|a| a.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// 从 OAuth 输出 JSON 中尽力提取 `chatgpt_plan_type`（作为 CPR 详情 `planType` 的备份）
+pub fn extract_plan_type_from_tokens(doc: &Value) -> Option<String> {
+    let creds = doc
+        .get("accounts")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("credentials"))
+        .or_else(|| doc.get("credentials"))
+        .unwrap_or(doc);
+    creds
+        .get("id_token")
+        .and_then(Value::as_str)
+        .and_then(decode_jwt_plan_type)
+        .or_else(|| {
+            creds
+                .get("access_token")
+                .and_then(Value::as_str)
+                .and_then(decode_jwt_plan_type)
+        })
+}
+
+#[derive(Clone, Debug)]
+pub struct PostOnboardProfileResult {
+    pub changed: bool,
+    pub applied_name: Option<String>,
+    pub applied_concurrency: Option<u32>,
+}
+
+/// 新上号完成后（或手动一键套用在线号时），按识别出的套餐自动改名与设置并发上限。
+/// 若 `preserve_sentinel_state_prefix` 为 true 且当前账号名已有 `1-`/`2-` 前缀，则保留原状态码不覆写哨兵状态。
+pub async fn apply_post_onboard_profile(
+    host: &HostClient,
+    account_id: &str,
+    email: &str,
+    settings: &PoolSettings,
+    fallback_plan_type: Option<&str>,
+    preserve_sentinel_state_prefix: bool,
+) -> Result<PostOnboardProfileResult, PluginFault> {
+    if account_id.trim().is_empty()
+        || (!settings.auto_rename_on_onboard
+            && !settings.auto_concurrency_by_plan
+            && settings.default_concurrency.is_none())
+    {
+        return Ok(PostOnboardProfileResult {
+            changed: false,
+            applied_name: None,
+            applied_concurrency: None,
+        });
+    }
+    let acct = get_account_detail(host, account_id).await?;
+    let detail_plan = acct["planType"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let effective_plan = detail_plan
+        .as_deref()
+        .or(fallback_plan_type)
+        .map(str::to_owned);
+
+    let current_name = acct["name"].as_str().unwrap_or_default().trim();
+    let state_code = if preserve_sentinel_state_prefix && current_name.starts_with("1-") {
+        "1"
+    } else if preserve_sentinel_state_prefix && current_name.starts_with("2-") {
+        "2"
+    } else {
+        "0"
+    };
+    let effective_email = acct["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(email);
+
+    let desired_name = if settings.auto_rename_on_onboard {
+        render_onboard_name(
+            &settings.name_template,
+            state_code,
+            effective_plan.as_deref(),
+            effective_email,
+        )
+    } else {
+        None
+    };
+    let desired_concurrency =
+        if settings.auto_concurrency_by_plan || settings.default_concurrency.is_some() {
+            resolve_onboard_concurrency(settings, effective_plan.as_deref()).map(Some)
+        } else {
+            None
+        };
+
+    let patched = patch_account_name_and_concurrency(
+        host,
+        &acct,
+        account_id,
+        desired_name.as_deref(),
+        desired_concurrency,
+    )
+    .await?;
+    Ok(PostOnboardProfileResult {
+        changed: patched.changed,
+        applied_name: desired_name.map(|_| patched.applied_name),
+        applied_concurrency: patched.applied_concurrency,
+    })
 }
 
 /// 同步候补池与 CPR 账号映射关系（按 ID 或邮箱自动关联，并同步 401 待重登状态）
@@ -529,6 +785,7 @@ pub async fn execute_entry_via_worker(
                     concurrency_limit: settings.default_concurrency,
                 })
             };
+            let fallback_plan_type = res.tokens.as_ref().and_then(extract_plan_type_from_tokens);
             let acct_id = if let Some(cb) = res.callback_url {
                 let flow_id = started_flow_id
                     .as_deref()
@@ -577,9 +834,38 @@ pub async fn execute_entry_via_worker(
             } else {
                 reauth_id.unwrap_or_default().to_owned()
             };
+            let mut post_summary = String::new();
             if is_relogin && !final_id.is_empty() {
                 let _ = set_account_enabled(host, &final_id, true).await;
                 entry.relogin_count = entry.relogin_count.saturating_add(1);
+            } else if !is_relogin && !final_id.is_empty() {
+                // 新号上号后自动按套餐改名与设置并发上限（失败不影响上号成功结果，仅附带提醒）
+                match apply_post_onboard_profile(
+                    host,
+                    &final_id,
+                    &entry.email,
+                    settings,
+                    fallback_plan_type.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    Ok(pr) => {
+                        let mut parts = Vec::new();
+                        if let Some(n) = pr.applied_name {
+                            parts.push(format!("已改名 {n}"));
+                        }
+                        if let Some(c) = pr.applied_concurrency {
+                            parts.push(format!("并发 {c}"));
+                        }
+                        if !parts.is_empty() {
+                            post_summary = format!("（{}）", parts.join(" · "));
+                        }
+                    }
+                    Err(e) => {
+                        post_summary = format!("（自动改名/并发跳过：{}）", e.message);
+                    }
+                }
             }
             if !final_id.is_empty() {
                 entry.cpr_account_id = Some(final_id.clone());
@@ -595,11 +881,11 @@ pub async fn execute_entry_via_worker(
 
             let msg = if is_relogin {
                 format!(
-                    "401 原地重登成功（第 {} 次，保留原分组与代理，登录出口：{route_label}）",
+                    "401 原地重登成功（第 {} 次，保留原名/分组与代理，登录出口：{route_label}）",
                     entry.relogin_count
                 )
             } else {
-                format!("一键上号成功并已加入目标分组（登录出口：{route_label}）")
+                format!("一键上号成功并已加入目标分组{post_summary}（登录出口：{route_label}）")
             };
             append_log(
                 host,
@@ -911,6 +1197,7 @@ mod tests {
             error_message: msg.map(str::to_owned),
             enabled,
             weight: 100,
+            concurrency_limit: Some(20),
             outbound_proxy_id: None,
             outbound_proxy_name: None,
             outbound_proxy_endpoint: None,
@@ -1063,5 +1350,65 @@ mod tests {
 
         let masked = mask_proxy_for_display("socks5h://alice:secret@9.9.9.9:1080");
         assert_eq!(masked, "socks5h://9.9.9.9:1080");
+    }
+
+    #[test]
+    fn renders_sentinel_compatible_names_and_resolves_plan_concurrency() {
+        let settings = PoolSettings::default();
+        assert_eq!(
+            render_onboard_name(
+                &settings.name_template,
+                "0",
+                Some("self_serve_business_prolite"),
+                "team@icloud.com"
+            )
+            .as_deref(),
+            Some("0-0-team5x-team@icloud.com")
+        );
+        assert_eq!(
+            render_onboard_name(&settings.name_template, "0", Some("team"), "t1@icloud.com")
+                .as_deref(),
+            Some("0-0-team-t1@icloud.com")
+        );
+        assert_eq!(
+            render_onboard_name(&settings.name_template, "0", Some("pro"), "p@icloud.com")
+                .as_deref(),
+            Some("0-2-pro-p@icloud.com")
+        );
+        assert_eq!(
+            render_onboard_name(&settings.name_template, "0", Some("plus"), "u@icloud.com")
+                .as_deref(),
+            Some("0-4-plus-u@icloud.com")
+        );
+        assert_eq!(
+            resolve_onboard_concurrency(&settings, Some("self_serve_business_prolite")),
+            Some(20)
+        );
+        assert_eq!(
+            resolve_onboard_concurrency(&settings, Some("team")),
+            Some(5)
+        );
+        assert_eq!(resolve_onboard_concurrency(&settings, Some("pro")), Some(4));
+        assert_eq!(
+            resolve_onboard_concurrency(&settings, Some("plus")),
+            Some(1)
+        );
+        assert_eq!(resolve_onboard_concurrency(&settings, Some("free")), None);
+
+        // Extract chatgpt_plan_type from JWT id_token fallback
+        let payload = crate::host_proxy_bridge::b64_encode(
+            br#"{"https://api.openai.com/auth":{"chatgpt_plan_type":"self_serve_business_prolite"}}"#,
+        )
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_owned();
+        let doc = json!({
+            "accounts": [{ "credentials": { "id_token": format!("hdr.{payload}.sig") } }]
+        });
+        assert_eq!(
+            extract_plan_type_from_tokens(&doc).as_deref(),
+            Some("self_serve_business_prolite")
+        );
     }
 }

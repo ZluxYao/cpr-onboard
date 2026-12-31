@@ -180,6 +180,7 @@ pub struct CprAccount {
     pub error_message: Option<String>,
     pub enabled: bool,
     pub weight: u16,
+    pub concurrency_limit: Option<u32>,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_name: Option<String>,
     pub outbound_proxy_endpoint: Option<String>,
@@ -257,6 +258,10 @@ pub async fn list_openai_accounts(host: &HostClient) -> Result<Vec<CprAccount>, 
                 error_message: a["errorMessage"].as_str().map(str::to_owned),
                 enabled: a["enabled"].as_bool().unwrap_or(false),
                 weight: a["weight"].as_u64().unwrap_or(1).clamp(1, 100) as u16,
+                concurrency_limit: a["concurrencyLimit"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0),
                 outbound_proxy_id: a["outboundProxyId"].as_str().map(str::to_owned),
                 outbound_proxy_name: a["outboundProxySummary"]["name"]
                     .as_str()
@@ -486,6 +491,101 @@ pub async fn set_account_enabled(
     )
     .await?;
     Ok(())
+}
+
+/// 读取 CPR 单账号完整详情（用于安全改名/改并发，保留原有分组、代理、RPM、图标等设置）
+pub async fn get_account_detail(host: &HostClient, account_id: &str) -> Result<Value, PluginFault> {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("accountId", account_id)
+        .finish();
+    let data = admin_json(
+        host,
+        "GET",
+        &format!("/api/admin/accounts/detail?{query}"),
+        None,
+    )
+    .await?;
+    let acct = data.get("account").cloned().unwrap_or(data);
+    if acct["id"].as_str() != Some(account_id) {
+        return Err(fault("宿主返回了不同账号详情，已终止自动更新"));
+    }
+    Ok(acct)
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountProfilePatchResult {
+    pub changed: bool,
+    pub applied_name: String,
+    pub applied_concurrency: Option<u32>,
+}
+
+/// 基于 CPR 完整详情安全更新账号名称 / 并发上限（仅在确有变更时调用 `/api/admin/accounts/update`）
+pub async fn patch_account_name_and_concurrency(
+    host: &HostClient,
+    acct: &Value,
+    account_id: &str,
+    new_name: Option<&str>,
+    new_concurrency: Option<Option<u32>>,
+) -> Result<AccountProfilePatchResult, PluginFault> {
+    let current_name = acct["name"].as_str().unwrap_or_default().trim().to_owned();
+    let target_name = new_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| current_name.clone());
+    let current_conc = acct["concurrencyLimit"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let target_conc = new_concurrency.unwrap_or(current_conc);
+    if target_name == current_name && target_conc == current_conc {
+        return Ok(AccountProfilePatchResult {
+            changed: false,
+            applied_name: target_name,
+            applied_concurrency: target_conc,
+        });
+    }
+
+    let group_ids: Vec<String> = acct["groups"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut payload = json!({
+        "accountId": account_id,
+        "name": target_name,
+        "notes": acct.get("notes").cloned().unwrap_or(Value::Null),
+        "enabled": acct["enabled"].as_bool().unwrap_or(true),
+        "concurrencyLimit": target_conc,
+        "weight": acct["weight"].as_u64().filter(|&w| (1..=100).contains(&w)).unwrap_or(1),
+        "groupIds": group_ids,
+    });
+    if let Some(icon) = acct
+        .get("platformIcon")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload["platformIcon"] = json!(icon);
+    }
+    if let Some(rpm) = acct.get("rpmLimit") {
+        payload["rpmLimit"] = rpm.clone();
+    }
+    if let Some(ma) = acct.get("modelAccess").filter(|v| !v.is_null()) {
+        payload["modelAccess"] = ma.clone();
+    }
+    if let Some(proxy_id) = acct.get("outboundProxyId").and_then(Value::as_str) {
+        payload["outboundProxyId"] = json!(proxy_id);
+    }
+    admin_json(host, "POST", "/api/admin/accounts/update", Some(payload)).await?;
+    Ok(AccountProfilePatchResult {
+        changed: true,
+        applied_name: target_name,
+        applied_concurrency: target_conc,
+    })
 }
 
 #[derive(Clone, Debug)]

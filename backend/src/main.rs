@@ -9,8 +9,8 @@ mod totp;
 
 use crate::{
     engine::{
-        execute_entry_via_worker, is_account_401_expired, pick_outbound_proxy, run_reconcile_tick,
-        sync_pool_with_cpr,
+        apply_post_onboard_profile, execute_entry_via_worker, is_account_401_expired,
+        pick_outbound_proxy, run_reconcile_tick, sync_pool_with_cpr,
     },
     host::{
         CreateAccountSettings, complete_oauth, fault, list_groups, list_openai_accounts,
@@ -68,6 +68,7 @@ fn management_registration() -> ManagementRegistration {
         ("POST", "api/pool/onboard"),
         ("POST", "api/pool/manual/start"),
         ("POST", "api/pool/manual/complete"),
+        ("POST", "api/pool/apply-profile"),
         ("POST", "api/pool/tick"),
         ("POST", "api/logs/clear"),
     ]
@@ -728,6 +729,7 @@ async fn dispatch_route(
             })
         };
         let acct_id = complete_oauth(host, flow_id, callback_url, create_cfg).await?;
+        let mut post_summary = String::new();
         if is_relogin {
             let target_id = if !acct_id.is_empty() {
                 acct_id.clone()
@@ -736,6 +738,33 @@ async fn dispatch_route(
             };
             if !target_id.is_empty() {
                 let _ = set_account_enabled(host, &target_id, true).await;
+            }
+        } else if !acct_id.is_empty() {
+            match apply_post_onboard_profile(
+                host,
+                &acct_id,
+                &entry_snapshot.email,
+                &settings,
+                None,
+                false,
+            )
+            .await
+            {
+                Ok(pr) => {
+                    let mut parts = Vec::new();
+                    if let Some(n) = pr.applied_name {
+                        parts.push(format!("已改名 {n}"));
+                    }
+                    if let Some(c) = pr.applied_concurrency {
+                        parts.push(format!("并发 {c}"));
+                    }
+                    if !parts.is_empty() {
+                        post_summary = format!("（{}）", parts.join(" · "));
+                    }
+                }
+                Err(e) => {
+                    post_summary = format!("（自动改名/并发跳过：{}）", e.message);
+                }
             }
         }
         let (email, aid) = {
@@ -764,9 +793,9 @@ async fn dispatch_route(
             (email, aid)
         };
         let msg = if is_relogin {
-            "手工重登成功并已恢复启用"
+            "手工重登成功并已恢复启用".to_owned()
         } else {
-            "手工上号成功并已加入目标分组"
+            format!("手工上号成功并已加入目标分组{post_summary}")
         };
         append_log(
             host,
@@ -775,10 +804,59 @@ async fn dispatch_route(
             &email,
             aid.clone(),
             true,
-            msg,
+            &msg,
         )
         .await;
         return Ok(json!({ "ok": true, "accountId": aid, "message": msg }));
+    }
+
+    if route == ("POST", "api/pool/apply-profile") {
+        let body = parse_body(payload)?;
+        let saved = load_settings(host).await?;
+        let effective_settings: PoolSettings = if body.get("settings").is_some_and(Value::is_object)
+        {
+            serde_json::from_value(body["settings"].clone())
+                .map(PoolSettings::normalize)
+                .unwrap_or(saved)
+        } else {
+            saved
+        };
+        let pool = load_pool(host).await?;
+        let targets: Vec<(String, String)> = pool
+            .items
+            .iter()
+            .filter_map(|e| {
+                e.cpr_account_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|aid| (aid.to_owned(), e.email.clone()))
+            })
+            .collect();
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut first_err: Option<String> = None;
+        for (aid, email) in targets {
+            match apply_post_onboard_profile(host, &aid, &email, &effective_settings, None, true)
+                .await
+            {
+                Ok(pr) if pr.changed => updated += 1,
+                Ok(_) => skipped += 1,
+                Err(e) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e.message);
+                    }
+                }
+            }
+        }
+        return Ok(json!({
+            "ok": failed == 0,
+            "updated": updated,
+            "skipped": skipped,
+            "failed": failed,
+            "error": first_err,
+        }));
     }
 
     if route == ("POST", "api/pool/tick") {
@@ -879,6 +957,7 @@ mod tests {
             ("POST", "api/pool/onboard"),
             ("POST", "api/pool/manual/start"),
             ("POST", "api/pool/manual/complete"),
+            ("POST", "api/pool/apply-profile"),
             ("POST", "api/pool/tick"),
             ("POST", "api/logs/clear"),
         ] {

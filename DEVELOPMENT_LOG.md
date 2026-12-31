@@ -1,5 +1,22 @@
 # CPR Team 上号（`cpr-onboard`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.6`：上号后自动按套餐改名（对齐 CPR 哨兵）与自动设置并发上限
+
+- **需求**：用户实测 `v0.1.5` 成功上号后，要求新号上完自动改名并自动修改并发量。
+- **具体改动与涉及文件**：
+  - [store.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/store.rs)：`PoolSettings` 新增向后兼容配置 `autoRenameOnOnboard`（默认 `true`）、`nameTemplate`（默认 `{状态码}-{档位码}-{套餐}-{邮箱}`）、`autoConcurrencyByPlan`（默认 `true`）、`planConcurrency`（默认 `team5x=20 / team=5 / pro500=8 / pro200=4 / pro100=2 / plus=1`）；
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/host.rs)：`CprAccount` 补充 `concurrencyLimit` 投影；新增 `get_account_detail` 与 `patch_account_name_and_concurrency`（完整读取 `/api/admin/accounts/detail` 后仅修改 `name`/`concurrencyLimit`，安全保留分组/代理/权重/RPM/图标/模型权限，无变化时不发写请求）；
+  - [engine.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/engine.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-onboard/backend/src/main.rs)：
+    - 新增与 `cpr-sentinel` 100% 对齐的 `normalize_plan_key`、`render_onboard_name`、`resolve_onboard_concurrency`、`extract_plan_type_from_tokens` 及 `apply_post_onboard_profile`；
+    - 新号上号（一键上号、批量上号、水位补位、`POST api/pool/manual/complete` 手工授权）成功后自动触发改名与设并发，日志直观展示结果；401 原地重登严格保留原账号名与并发；
+    - 新增 `POST api/pool/apply-profile` 管理路由（15 条管理路由），支持一键将当前改名与并发规则补齐套用到池内已在线账号（自动保留哨兵 `1-`/`2-` 状态前缀）；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/App.vue)、[api.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/api.ts)、[types.ts](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/types.ts)、[style.css](file:///Users/zlux/subPlugin/cpr-onboard/frontend/src/style.css)：设置弹窗新增自动改名开关、模板输入与实时示例预览、6 档套餐并发网格与「套用到已在线号」按钮；主表与移动端卡片展示实际 CPR 账号名与 `并发 X` 胶囊；
+  - 版本与文档：递增至 `0.1.6`（[plugin.json](file:///Users/zlux/subPlugin/cpr-onboard/plugin.json)、[Cargo.toml](file:///Users/zlux/subPlugin/cpr-onboard/backend/Cargo.toml)、[package.json](file:///Users/zlux/subPlugin/cpr-onboard/frontend/package.json)），新增 [v0.1.6.md](file:///Users/zlux/subPlugin/cpr-onboard/docs/releases/v0.1.6.md)，更新 [TASKS.md](file:///Users/zlux/subPlugin/cpr-onboard/TASKS.md) 与 [PROJECT.md](file:///Users/zlux/subPlugin/cpr-onboard/PROJECT.md)。
+- **验证**：
+  - 后端：`cargo fmt --check` 通过、`cargo test --locked --offline`（12/12 通过，新增 `renders_sentinel_compatible_names_and_resolves_plan_concurrency` 覆盖 Team 5x/Team 1x/Pro/Plus 命名、并发映射与 JWT `chatgpt_plan_type` 解析）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 告警）；
+  - 前端：`pnpm --dir frontend build`（`vue-tsc --noEmit && vite build`）通过；CI 版本与发布说明一致性脚本通过。
+- **未验证项**：本机无 Chrome 远程调试，未做浏览器自动化截图；待推送 `v0.1.6` 后在真实 CPR 宿主机实测新上号自动改名/改并发及「套用到已在线号」。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.5`：自动复用带鉴权 CPR 代理（`host.http.proxy` 免填账密）、直连 `auth.openai.com/oauth/authorize`、多行代理池与强制 IPv4
 
 - **需求**：① 用户实测 `v0.1.4` 提示带鉴权 CPR 代理需重填密码，要求插件直接复用 CPR 代理免手填；② 填入代理后已彻底绕开 403，但 OpenAI 默认将账号路由到 `email_verification`（`email_otp_required`），用户指出可切换为「密码 + 2FA」登录；③ 借鉴 `yaoheqi/gpt-auth-bridge` 中两项合规架构优化（严禁引入任何 CAPTCHA / Turnstile / Cloudflare 打码过盾能力）：直连 `https://auth.openai.com/oauth/authorize` 跳过 `GET https://chatgpt.com/` 首页额外拦截，并支持多行登录代理池轮换、连通性预检与强制 IPv4 出站（`CURL_CFFI_IP_FAMILY=4`）。

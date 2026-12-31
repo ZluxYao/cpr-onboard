@@ -1,7 +1,7 @@
 # CPR Team 上号（`personal.cpr-onboard`）项目说明
 
 - **插件标识**：`personal.cpr-onboard`（独立 CPR `3.70.0` `trustedProcess` 插件，不修改 CPR 源码，与 `cpr-sentinel` / `cpr-siwc` 完全隔离）
-- **核心能力**：`management` v2（14 条管理路由，含登录代理池预检 `api/proxies/preflight`）+ `maintenance`（后台 `RECONCILE` 周期巡检 401 自动重登与可选水位补位）
+- **核心能力**：`management` v2（15 条管理路由，含登录代理池预检 `api/proxies/preflight` 与在线号套用改名/并发 `api/pool/apply-profile`）+ `maintenance`（后台 `RECONCILE` 周期巡检 401 自动重登与可选水位补位）
 - **私有状态**：
   - `pool`：`settings`（插件、登录入口模式 `direct_oauth`/`web_legacy`、多行登录代理池、强制 IPv4 与可选外部 Worker 配置）、`entries`（候补池与已绑定凭据条目、近 1 小时补位限速记录）
   - `logs`：`events`（最近 200 条上号/重登/导入日志，不记录密码与 2FA 密钥）

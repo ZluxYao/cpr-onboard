@@ -56,6 +56,30 @@ pub fn parse_login_proxy_pool(raw: &str) -> Vec<String> {
     out
 }
 
+pub const DEFAULT_NAME_TEMPLATE: &str = "{状态码}-{档位码}-{套餐}-{邮箱}";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_name_template() -> String {
+    DEFAULT_NAME_TEMPLATE.to_owned()
+}
+
+pub fn default_plan_concurrency() -> BTreeMap<String, u32> {
+    [
+        ("team5x", 20),
+        ("team", 5),
+        ("pro500", 8),
+        ("pro200", 4),
+        ("pro100", 2),
+        ("plus", 1),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PoolSettings {
@@ -77,8 +101,20 @@ pub struct PoolSettings {
     pub default_proxy_ids: Vec<String>,
     /// 新号默认调度权重（CPR 范围 1–100，Team 推荐 100）
     pub default_weight: u16,
-    /// 新号默认并发上限（留空则不限制）
+    /// 新号兜底默认并发上限（留空则不限制）
     pub default_concurrency: Option<u32>,
+    /// 新号上号后自动按套餐改名（与 CPR 哨兵三态命名规则一致）
+    #[serde(default = "default_true")]
+    pub auto_rename_on_onboard: bool,
+    /// 新号自动改名模板（支持 {状态码} {档位码} {套餐} {邮箱} {邮箱前缀}）
+    #[serde(default = "default_name_template")]
+    pub name_template: String,
+    /// 新号上号后按识别到的套餐自动设置并发上限
+    #[serde(default = "default_true")]
+    pub auto_concurrency_by_plan: bool,
+    /// 按套餐档位设置的并发上限（team5x/team/pro500/pro200/pro100/plus，缺失时回退 default_concurrency）
+    #[serde(default = "default_plan_concurrency")]
+    pub plan_concurrency: BTreeMap<String, u32>,
     /// Team 账号出现 401 / credential_expired 时自动原地重新登录（保留原分组/权重/代理）
     pub auto_relogin_401: bool,
     /// 单号自动重登冷却时长（分钟）
@@ -107,6 +143,10 @@ impl Default for PoolSettings {
             default_proxy_ids: Vec::new(),
             default_weight: 100,
             default_concurrency: None,
+            auto_rename_on_onboard: true,
+            name_template: default_name_template(),
+            auto_concurrency_by_plan: true,
+            plan_concurrency: default_plan_concurrency(),
             auto_relogin_401: true,
             relogin_cooldown_minutes: 30,
             max_consecutive_failures: 3,
@@ -137,6 +177,12 @@ impl PoolSettings {
         self.default_proxy_ids.retain(|s| !s.trim().is_empty());
         self.default_weight = self.default_weight.clamp(1, 100);
         self.default_concurrency = self.default_concurrency.filter(|&v| v > 0);
+        self.name_template = self.name_template.trim().chars().take(128).collect();
+        if self.name_template.is_empty() {
+            self.name_template = default_name_template();
+        }
+        self.plan_concurrency
+            .retain(|k, v| !k.trim().is_empty() && *v > 0);
         self.relogin_cooldown_minutes = self.relogin_cooldown_minutes.clamp(1, 1440);
         self.max_consecutive_failures = self.max_consecutive_failures.clamp(1, 20);
         self.max_replenish_per_hour = self.max_replenish_per_hour.clamp(1, 60);

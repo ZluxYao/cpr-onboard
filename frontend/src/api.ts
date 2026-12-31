@@ -58,7 +58,8 @@ export const api = {
     request<ManualStartResult>('POST', 'api/pool/manual/start', payload),
   manualComplete: (payload: { id: string; flowId: string; callbackUrl: string; isRelogin: boolean }) =>
     request<{ ok: boolean; accountId?: string; message: string }>('POST', 'api/pool/manual/complete', payload),
-  tickNow: () =>
-    request<{ ok: boolean; relogged: number; replenished: number; failed: number; needReloginCount: number }>('POST', 'api/pool/tick', {}),
+  applyProfile: (settings?: PoolSettings) =>
+    request<{ ok: boolean; updated: number; skipped: number; failed: number; error?: string | null }>('POST', 'api/pool/apply-profile', settings ? { settings } : {}),
+  tickNow: () => request<{ ok: boolean; relogged: number; replenished: number; failed: number; needReloginCount: number }>('POST', 'api/pool/tick', {}),
   clearLogs: () => request<{ ok: boolean }>('POST', 'api/logs/clear', {}),
 }
